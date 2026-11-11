@@ -6,6 +6,10 @@ import pytest
 
 # 测试不打真实网络、不写生产日志、不污染真实用量账本
 # （必须在 import 代理模块之前设置）
+os.environ["PYTHON_DOTENV_DISABLED"] = "1"
+os.environ["ENV_FILE"] = os.path.join(
+    tempfile.mkdtemp(prefix="proxy-env-test-"), ".env"
+)
 os.environ["LOG_TO_FILE"] = "0"
 os.environ["PREFLIGHT"] = "0"
 os.environ["USAGE_DIR"] = tempfile.mkdtemp(prefix="proxy-usage-test-")

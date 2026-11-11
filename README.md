@@ -22,19 +22,32 @@ ZCode ──OpenAI 协议──▶ 127.0.0.1:4000 ──google-genai──▶ Ve
 ## 快速开始
 
 ```powershell
-pip install -r requirements.txt
+python -m venv .venv
+.\.venv\Scripts\python.exe -m pip install -r requirements.txt
 
 copy .env.example .env      # 然后填 GEMINI_API_KEY 或配置服务账号
-python vertex_openai_proxy.py
+.\.venv\Scripts\python.exe vertex_openai_proxy.py
 ```
 
-或双击 `start_proxy.bat`（自带 Key 空值检查与端口占用检查）。自测：`test_proxy.bat`。
+或双击 `start_proxy.bat`（先跑一遍启动前体检：依赖 / `.env` / 鉴权 / 端口）。自测：`test_proxy.bat`。
+
+体检单独跑也行，排查「服务起来了但每个请求都 500」时第一步就看它：
+
+```powershell
+.\.venv\Scripts\python.exe tools/doctor.py          # 端口取 .env 的 PROXY_PORT
+.\.venv\Scripts\python.exe tools/doctor.py --port 4001
+```
+
+退出码 `0` = 可以启动（可能带告警），`1` = 有致命问题（缺依赖、凭证路径不存在、鉴权配置矛盾）。
+
+端口优先级：**`.env` 的 `PROXY_PORT` 优先**（代理加载 `.env` 时 override，脚本与该值对齐，
+传参不一致时会提示并改用 `.env` 的值）；`.env` 没写时依次用 命令行参数 > 环境变量 `PROXY_PORT` > `4000`。
 
 ### 推荐：后台模式启动（`start_proxy_daemon.bat`）
 
 ```bat
 start_proxy_daemon.bat      :: 后台启动，窗口可关
-stop_proxy.bat              :: 停止（默认 4000，可传端口：stop_proxy.bat 4001）
+stop_proxy.bat              :: 核验本项目进程身份后停止（端口默认取 .env 的 PROXY_PORT，也可传参：stop_proxy.bat 4001）
 ```
 
 **为什么需要它**：Windows 控制台的「快速编辑模式」下，只要你在窗口里**用鼠标框选文字**，
@@ -107,6 +120,16 @@ OpenAI / 本地 Ollama / 自建中转站。一个实现覆盖全部，配置驱�
 | `relay/任意名字` | 中转站，模型名原样透传 |
 
 `base_url` 为空 = 该 provider 未启用，不会被劫持。
+
+### provider 级代理配置
+
+| 字段 | 取值 | 作用 |
+| --- | --- | --- |
+| `proxy` | `false` | 强制直连。国内站点（如 `developer.amd.com.cn`）走 Clash 反而更慢，加上它就绕开代理 |
+| `proxy` | `"http://127.0.0.1:1080"` | 指定这条通道专用的代理，覆盖 `.env` 的 `VERTEX_PROXY` |
+| 不写 | — | 默认：本地地址直连，其余走 `VERTEX_PROXY` |
+
+通用 OpenAI 兼容通道的 key 存在 `.env` 里：改完**下一次请求就生效**（按 mtime 重读，不用重启）。显式清空 key 会立即停用该值，不会回退到进程里的旧 key。端口、日志和限额等启动时读取的配置需要重启。
 
 ### Google AI Studio（原生通道，非兼容层）
 
@@ -197,7 +220,7 @@ curl http://127.0.0.1:4000/v1/models  # 会列出 ollama/qwen2.5:7b 等
 
 ## 配置
 
-全部在 `.env`，改完下一次请求生效（换 Key 无需重启）。逐项说明见 `.env.example`。
+配置在 `.env`，逐项说明见 `.env.example`。API Key 支持热更新；端口、日志和限额等启动时读取的配置需要重启。
 
 常用：
 
@@ -280,7 +303,7 @@ Agent 真实负载因前缀更稳定，命中率通常更高。
 
 - `_note` 会原样显示在 `/stats` 页面底部，用来提醒"这是示例价"
 - 没配价格的模型不会编造金额，会列在 `/stats` 的 `missing_prices` 里
-- 价格**只用于估算展示，不参与限额拦截**（避免厂商调价导致误拦）
+- 价格同时用于成本展示与 `DAILY_COST_LIMIT` 拦截；未配价格的模型无法提供有效的成本限额保护
 
 ### 计数口径（与客户端统计不一致是正常的）
 
@@ -395,9 +418,13 @@ LOG_BACKUPS=5     保留份数
 ## 测试
 
 ```powershell
-pip install -r requirements-dev.txt
-python -m pytest        # 100 个用例，约 6 秒，零网络、不需要 Key
+.\.venv\Scripts\python.exe -m pip install -r requirements-dev.txt
+.\.venv\Scripts\python.exe -m pytest
+.\.venv\Scripts\python.exe -m black --check .
+.\.venv\Scripts\python.exe -m pip check
 ```
+
+测试隔离真实 `.env`、日志、签名缓存和用量账本，不调用上游模型。Windows 下另有批处理与进程身份校验测试。
 
 用例覆盖历史踩过的坑：并行工具合并、`function_response` 不合并、`thought_signature` 回传与
 **缺签名降级**、服务端工具桥接、429 重试、硬错误 HTTP 化、脱敏往返、流式拆包、
@@ -409,11 +436,14 @@ python -m pytest        # 100 个用例，约 6 秒，零网络、不需要 Key
 | 客户端看到的现象 | 真正原因 | 处理 |
 | --- | --- | --- |
 | 连接被拒绝 / 无法连接 127.0.0.1:4000 | **本代理没启动** | 双击 `start_proxy.bat`，或 `python vertex_openai_proxy.py` |
+| 启动脚本报「进程启动后立刻退出」，或 `console.err.log` 里有 `ModuleNotFoundError` | 依赖没装到当前这个 Python 上 | 双击 `setup.bat`（或 `python -m pip install -r requirements.txt`） |
+| 启动脚本报「服务账号 JSON 不存在」 | `.env` 的 `VERTEX_SA_JSON` 指向的文件不在了（换机器 / 移动过项目） | 把 JSON 放回去，或改 `VERTEX_AUTH=auto` 回落 API Key |
+| 体检说端口被占用但 `/healthz` 没响应 | 别的程序占了 4000，或上一个代理进程僵住 | `stop_proxy.bat` 收尾；或换端口（`.env` 的 `PROXY_PORT`） |
 | `[网络不可达] Clash/VPN 的代理端口 127.0.0.1:7897 连不上` | Clash / VPN 没开，或换了端口 | 开 Clash；改 `.env` 的 `VERTEX_PROXY` |
 | `[网络不可达] 本机连不上 Google` | 没联网，或未配代理且被墙 | 检查网络；配 `VERTEX_PROXY` |
 | `本机到 Google 的连接不通或被打断` | 节点抖动、TLS 被重置 | 代理已自动重试过，换节点或稍后重发 |
 | `429 RESOURCE_EXHAUSTED` | 配额/速率用尽 | 等 30~60 秒；或改用 flash；Claude 需先申请配额 |
-| `missing a thought_signature` | 代理重启导致签名缓存丢失 | 新建对话；或改用 2.5 系列 |
+| `missing a thought_signature` | 签名缓存缺失或对应记录已淘汰 | 新建对话；或改用 2.5 系列 |
 | `404 NOT_FOUND ... publishers/.../models/X` | 模型 ID 不存在或区域不对 | Gemini 用 `location=global`；Claude 也仅 global |
 | `maxOutputTokens ... supported range is from 1 to 65537` | 客户端把 `max_tokens` 按"上下文长度"填超了（如 128000） | 代理已按 `MODEL_META` 自动截断并记 WARNING；建议客户端也改到 65536 以内 |
 | `max_tokens and max_completion_tokens cannot both be set` | 客户端同时发了这两个字段 | 代理已去重（保留 `max_tokens`）；无需处理 |
@@ -429,7 +459,7 @@ python -m pytest        # 100 个用例，约 6 秒，零网络、不需要 Key
 
 - 图片支持 `data:` base64 / 本地路径 / `file://` / `http(s)`（远程只做透传，未实测）；**视频与 PDF 未支持**
 - `response_format` 只支持 `json_object`，不支持严格 `json_schema`
-- 代理重启后签名缓存清空，继续旧对话里带 `tool_call` 会 400 —— 新建对话即可
+- 工具签名缓存保存在 `data/sig-cache.jsonl`，重启会恢复最近 2000 条；缓存缺失时有文本降级处理，必要时新建对话
 - 单用户设计，没有并发/多租户隔离
 
 ## 安全

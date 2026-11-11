@@ -161,7 +161,7 @@ MODEL_ALIASES = {
 # 3.8-flash / 4-argon 要求回传的 functionCall 必须带原始 thought_signature，
 # 但 OpenAI 协议里没有这个字段，客户端回传历史时必然丢失。
 # 这里在网关内按 tool_call_id 记住原始 part，回传时原样塞回去。
-# 注意：进程重启后缓存丢失，历史里带旧 tool_call 的会话会 400，重新开对话即可。
+# 缓存落盘到 data/sig-cache.jsonl，启动恢复最近 2000 条；缺失记录按下方逻辑降级。
 # --------------------------------------------------------------------------
 _SIG_CACHE: "OrderedDict[str, Any]" = OrderedDict()
 _SIG_CACHE_MAX = 2000

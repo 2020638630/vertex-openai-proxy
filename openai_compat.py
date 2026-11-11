@@ -19,11 +19,16 @@ from typing import Any, Dict, Iterator, List, Optional, Tuple
 from urllib.parse import urlparse
 
 import httpx
+from dotenv import dotenv_values
 
 log = logging.getLogger("openai-compat")
 
 CONFIG_FILE = os.getenv("PROVIDERS_FILE") or os.path.join(
     os.path.dirname(os.path.abspath(__file__)), "providers.json"
+)
+
+ENV_FILE = os.getenv("ENV_FILE") or os.path.join(
+    os.path.dirname(os.path.abspath(__file__)), ".env"
 )
 
 # 透传给上游的字段白名单（其余字段丢弃，避免上游报 unknown field）
@@ -103,12 +108,40 @@ def resolve(
 # --------------------------------------------------------------------------
 # 请求构造
 # --------------------------------------------------------------------------
+_ENV_CACHE: Dict[str, Any] = {"path": "", "mtime": -1.0, "values": {}}
+
+
+def _env_file_values() -> Dict[str, str]:
+    """按 mtime 缓存读取 .env：改了 key 不用重启服务。
+
+    不能直接用 load_dotenv(override=True) —— 它会把整个 .env 灌进 os.environ，
+    测试和子进程会跟着被污染。这里只取值，不改进程环境。
+    """
+    path = ENV_FILE
+    try:
+        mtime = os.path.getmtime(path)
+    except OSError:
+        return {}
+    if _ENV_CACHE["path"] != path or _ENV_CACHE["mtime"] != mtime:
+        try:
+            values = dotenv_values(path) or {}
+        except Exception:  # 文件写坏时不要影响请求
+            return {}
+        _ENV_CACHE["path"] = path
+        _ENV_CACHE["mtime"] = mtime
+        _ENV_CACHE["values"] = {k: (v or "") for k, v in values.items()}
+    return _ENV_CACHE["values"]
+
+
 def _api_key(cfg: Dict[str, Any]) -> str:
+    """key 优先取 .env（支持热更新），其次进程环境变量，最后配置里的内联值。"""
     env_name = (cfg.get("api_key_env") or "").strip()
     if env_name:
-        key = (os.getenv(env_name) or "").strip()
-        if key:
-            return key
+        values = _env_file_values()
+        if env_name in values:
+            return values[env_name].strip()
+        if env_name in os.environ:
+            return os.environ[env_name].strip()
     return (cfg.get("api_key") or "").strip()
 
 
@@ -163,8 +196,20 @@ def _url(cfg: Dict[str, Any]) -> str:
     return (cfg.get("base_url") or "").rstrip("/") + "/chat/completions"
 
 
-def _proxy_for(url: str) -> Optional[str]:
-    """本地服务（Ollama）不走代理；外网走 .env 里的 VERTEX_PROXY。"""
+def _proxy_for(url: str, cfg: Optional[Dict[str, Any]] = None) -> Optional[str]:
+    """决定这条请求走不走代理。
+
+    优先级：
+      1. provider 配置里的 proxy：false = 强制直连（国内站点免绕道）、字符串 = 指定代理；
+      2. 未显式指定代理的本地服务（Ollama 等）直连；
+      3. 其余走 .env 里的 VERTEX_PROXY / HTTPS_PROXY。
+    """
+    explicit = (cfg or {}).get("proxy")
+    if explicit is False:
+        return None
+    if isinstance(explicit, str) and explicit.strip():
+        return explicit.strip()
+
     host = (urlparse(url).hostname or "").lower()
     if host in _LOCAL_HOSTS:
         return None
@@ -178,9 +223,9 @@ def _timeout() -> float:
         return 600.0
 
 
-def _client(url: str) -> httpx.Client:
-    proxy = _proxy_for(url)
-    kwargs: Dict[str, Any] = {"timeout": _timeout()}
+def _client(url: str, cfg: Optional[Dict[str, Any]] = None) -> httpx.Client:
+    proxy = _proxy_for(url, cfg)
+    kwargs: Dict[str, Any] = {"timeout": _timeout(), "trust_env": False}
     if proxy:
         kwargs["proxy"] = proxy
     return httpx.Client(**kwargs)
@@ -212,7 +257,7 @@ def _check(r: Any) -> None:
 
 def post_json(cfg: Dict[str, Any], payload: Dict[str, Any]) -> Dict[str, Any]:
     url = _url(cfg)
-    with _client(url) as c:
+    with _client(url, cfg) as c:
         r = c.post(url, json=payload, headers=_headers(cfg))
     _check(r)
     return r.json()
@@ -223,7 +268,7 @@ def iter_chunks(
 ) -> Iterator[Dict[str, Any]]:
     """逐条吐出上游的 SSE 数据（已解析成 dict），遇到 [DONE] 结束。"""
     url = _url(cfg)
-    with _client(url) as c:
+    with _client(url, cfg) as c:
         with c.stream("POST", url, json=payload, headers=_headers(cfg)) as r:
             _check(r)
             for line in r.iter_lines():

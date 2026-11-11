@@ -16,6 +16,10 @@ __pycache__/
 *.py[cod]
 .pytest_cache/
 
+# ===== 虚拟环境（依赖与全局 Python 隔离）=====
+.venv/
+venv/
+
 # ===== IDE / 编辑器 =====
 .zcode/
 .vscode/

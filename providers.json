@@ -64,6 +64,37 @@
     "models": ["openai/gpt-oss-20b", "allam-2-7b"]
   },
 
+  "nvidia": {
+    "base_url": "https://integrate.api.nvidia.com/v1",
+    "api_key_env": "NVIDIA_API_KEY",
+    "models": [
+      "minimaxai/minimax-m3.1-flash",
+      "deepseek-ai/deepseek-v4.1-flash",
+      "openai/gpt-oss-20b",
+      "z-ai/glm-5.3-flash",
+      "nvidia/nemotron-3.5-lightning-30b-a3b",
+      "nvidia/llama-3.1-nemotron-70b-instruct"
+    ],
+    "_note": "NVIDIA NIM 免费额度（build.nvidia.com）。2026-11-03 实测：minimax-m3.1-flash 全项正常（2.8s/工具/流式首块0.9s，回 usage 含 cached_tokens）；deepseek-v4.1-flash 工具可用但非流式偶发 500、流式首块 27s；kimi-k2.6 在清单里但本账号 404（Function not found），未列入 models。"
+  },
+
+  "amd": {
+    "base_url": "https://developer.amd.com.cn/radeon/api/v1",
+    "api_key_env": "AMD_API_KEY",
+    "proxy": false,
+    "models": [
+      "DeepSeek-V4-Flash",
+      "DeepSeek-V4.1-Flash",
+      "Qwen3.8-Flash-Next",
+      "Qwen3.8-27B",
+      "GLM-5.3-Flash",
+      "MiMo-V2.6-Flash",
+      "Gemma-4-31B-IT",
+      "MiniCPM5-2B"
+    ],
+    "_note": "AMD Radeon Cloud Token Factory（中国区，key 前缀 rc-）。2026-11-03 实测：DeepSeek-V4-Flash 全项正常（3.8s/工具/流式，usage 带 cost 明细）；DeepSeek-V4.1-Flash 工具与流式可用、非流式会挂住；Qwen3.8-Flash-Next 并发上限 192，繁忙时 429；d3/d3-flash 不是 chat 模型（走 /v1/systemone），未列入。"
+  },
+
   "grok": {
     "base_url": "https://api.x.ai/v1",
     "api_key_env": "XAI_API_KEY",

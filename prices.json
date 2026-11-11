@@ -125,6 +125,26 @@
     "in": 0.075,
     "out": 0.3
   },
+  "nvidia/minimaxai/minimax-m3.1-flash": {
+    "in": 0.0,
+    "out": 0.0,
+    "_note": "NVIDIA NIM 免费额度"
+  },
+  "nvidia/deepseek-ai/deepseek-v4.1-flash": {
+    "in": 0.0,
+    "out": 0.0,
+    "_note": "NVIDIA NIM 免费额度"
+  },
+  "amd/DeepSeek-V4-Flash": {
+    "in": 0.0,
+    "out": 0.0,
+    "_note": "AMD Radeon Token Factory 免费公共模型"
+  },
+  "amd/DeepSeek-V4.1-Flash": {
+    "in": 0.0,
+    "out": 0.0,
+    "_note": "AMD Radeon Token Factory 免费公共模型"
+  },
   "ollama/qwen2.5:7b": {
     "in": 0.0,
     "out": 0.0
