@@ -532,14 +532,14 @@
         <svg viewBox="0 0 24 24"><path d="M12 2L2 7l10 5 10-5-10-5zM2 17l10 5 10-5M2 12l10 5 10-5"/></svg>
       </div>
       <div class="title-group">
-        <h1>本地代理网关用量监控 <span class="mode-pill" id="gw-mode">BLOCK</span></h1>
+        <h1>本地代理网关用量监控 <span class="mode-pill" id="gw-mode">—</span></h1>
         <p>本地模型网关实时状态 · 端口 4000</p>
       </div>
     </div>
     <div class="controls">
       <div class="status-badge">
-        <span class="status-dot online" id="status-dot"></span>
-        <span id="status-text">实时连接</span>
+        <span class="status-dot loading" id="status-dot"></span>
+        <span id="status-text">加载中…</span>
       </div>
       <button class="btn-refresh" id="btn-refresh" onclick="fetchData()">
         <svg viewBox="0 0 24 24"><path d="M23 4v6h-6M1 20v-6h6M3.51 9a9 9 0 0 1 14.85-3.36L23 10M1 14l4.64 4.36A9 9 0 0 0 20.49 15"/></svg>
@@ -554,6 +554,8 @@
     <button class="alert-btn" onclick="fetchData()">重试连接</button>
   </div>
 
+  <div id="price-warning" role="status" style="display:none; color:var(--amber); overflow-wrap:anywhere;"></div>
+
   <!-- KPI 四大核心指标 -->
   <div class="kpi-grid">
     <!-- 今日估算花费 -->
@@ -562,8 +564,8 @@
         <span>今日估算花费</span>
         <span class="kpi-icon"><svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><circle cx="12" cy="12" r="10"/><path d="M12 6v12M16 10H9.5a2.5 2.5 0 0 0 0 5H14"/></svg></span>
       </div>
-      <div class="kpi-value" id="kpi-cost">$0.00</div>
-      <div class="kpi-sub" id="kpi-cost-sub">近7日累计: $0.00</div>
+      <div class="kpi-value" id="kpi-cost">—</div>
+      <div class="kpi-sub" id="kpi-cost-sub">等待数据</div>
     </div>
 
     <!-- 今日 Tokens 总量 -->
@@ -572,8 +574,8 @@
         <span>今日 Tokens 总量</span>
         <span class="kpi-icon"><svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M21 16V8a2 2 0 0 0-1-1.73l-7-4a2 2 0 0 0-2 0l-7 4A2 2 0 0 0 3 8v8a2 2 0 0 0 1 1.73l7 4a2 2 0 0 0 2 0l7-4A2 2 0 0 0 21 16z"/></svg></span>
       </div>
-      <div class="kpi-value" id="kpi-tokens">0</div>
-      <div class="kpi-sub" id="kpi-tokens-sub">入: 0 · 出: 0</div>
+      <div class="kpi-value" id="kpi-tokens">—</div>
+      <div class="kpi-sub" id="kpi-tokens-sub">等待数据</div>
     </div>
 
     <!-- 今日请求数 -->
@@ -582,8 +584,8 @@
         <span>今日请求数</span>
         <span class="kpi-icon"><svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><polyline points="22 12 18 12 15 21 9 3 6 12 2 12"/></svg></span>
       </div>
-      <div class="kpi-value" id="kpi-reqs">0</div>
-      <div class="kpi-sub" id="kpi-reqs-sub">失败: 0 次 · 成功率: 100.0%</div>
+      <div class="kpi-value" id="kpi-reqs">—</div>
+      <div class="kpi-sub" id="kpi-reqs-sub">等待数据</div>
     </div>
 
     <!-- 缓存命中率 -->
@@ -592,8 +594,8 @@
         <span>缓存命中率</span>
         <span class="kpi-icon"><svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M20 6L9 17l-5-5"/></svg></span>
       </div>
-      <div class="kpi-value" id="kpi-cache">0.0%</div>
-      <div class="kpi-sub" id="kpi-cache-sub">已省: 0 tokens</div>
+      <div class="kpi-value" id="kpi-cache">—</div>
+      <div class="kpi-sub" id="kpi-cache-sub">等待数据</div>
     </div>
   </div>
 
@@ -601,14 +603,14 @@
   <div class="limits-panel">
     <div class="limits-head">
       <span class="limits-title">今日额度与限流水位</span>
-      <span style="font-size:11px; color:var(--text-dim);" id="limit-rpm-tag">限流保护: 30 RPM</span>
+      <span style="font-size:11px; color:var(--text-dim);" id="limit-rpm-tag">等待数据</span>
     </div>
     <div class="limits-grid">
       <!-- 今日花费 / 上限（主口径） -->
       <div class="limit-item">
         <div class="limit-labels">
-          <span class="limit-name">今日花费 水位</span>
-          <span class="limit-stat" id="stat-cost"><span class="ls-cur">$0.00</span><span class="ls-sum"> / $0</span><span class="ls-pct">(0.0%)</span></span>
+          <span class="limit-name">今日估算花费 水位</span>
+          <span class="limit-stat" id="stat-cost">—</span>
         </div>
         <div class="progress-bg">
           <div class="progress-fill" id="bar-cost"></div>
@@ -618,7 +620,7 @@
       <div class="limit-item">
         <div class="limit-labels">
           <span class="limit-name">未命中 Token 水位</span>
-          <span class="limit-stat" id="stat-uncached"><span class="ls-cur">0</span><span class="ls-sum"> / 0</span><span class="ls-pct">(0.0%)</span></span>
+          <span class="limit-stat" id="stat-uncached">—</span>
         </div>
         <div class="progress-bg">
           <div class="progress-fill" id="bar-uncached"></div>
@@ -628,7 +630,7 @@
       <div class="limit-item">
         <div class="limit-labels">
           <span class="limit-name">总 Token 水位</span>
-          <span class="limit-stat" id="stat-tokens"><span class="ls-cur">0</span><span class="ls-sum"> / 0</span><span class="ls-pct">(0.0%)</span></span>
+          <span class="limit-stat" id="stat-tokens">—</span>
         </div>
         <div class="progress-bg">
           <div class="progress-fill" id="bar-tokens"></div>
@@ -638,7 +640,7 @@
       <div class="limit-item">
         <div class="limit-labels">
           <span class="limit-name">每日请求上限</span>
-          <span class="limit-stat" id="stat-reqs"><span class="ls-cur">0</span><span class="ls-sum"> / 0</span><span class="ls-pct">(0.0%)</span></span>
+          <span class="limit-stat" id="stat-reqs">—</span>
         </div>
         <div class="progress-bg">
           <div class="progress-fill" id="bar-reqs"></div>
@@ -654,7 +656,7 @@
       <div class="tab-group">
         <button class="tab-btn active" id="tab-tokens" onclick="switchMetric('tokens')">Tokens 趋势</button>
         <button class="tab-btn" id="tab-requests" onclick="switchMetric('requests')">请求数走势</button>
-        <button class="tab-btn" id="tab-cost" onclick="switchMetric('cost')">成本趋势</button>
+        <button class="tab-btn" id="tab-cost" onclick="switchMetric('cost')">估算花费趋势</button>
       </div>
     </div>
     <div class="canvas-wrapper" id="canvas-wrapper">
@@ -669,10 +671,10 @@
     <div class="sub-panel">
       <div class="sub-panel-title">
         今日模型分布
-        <span id="model-count-tag">共 0 个模型</span>
+        <span id="model-count-tag">—</span>
       </div>
       <div class="model-list" id="model-list">
-        <div class="empty-state">暂无模型调用数据</div>
+        <div class="empty-state">正在加载模型数据</div>
       </div>
     </div>
 
@@ -680,19 +682,19 @@
     <div class="sub-panel">
       <div class="sub-panel-title">
         最近错误日志
-        <span id="error-count-tag">无异常</span>
+        <span id="error-count-tag">—</span>
       </div>
       <div class="error-list" id="error-list">
         <div class="empty-state">
           <svg viewBox="0 0 24 24"><path d="M22 11.08V12a10 10 0 1 1-5.93-9.14"/><polyline points="22 4 12 14.01 9 11.01"/></svg>
-          <span>今日运行顺畅，暂无错误记录</span>
+          <span>正在加载错误记录</span>
         </div>
       </div>
     </div>
   </div>
   <!-- 页脚：更新时间与自动刷新倒计时 -->
   <footer class="footer">
-    <span id="last-updated">更新于 --:--:--</span>
+    <span id="last-updated">尚未成功加载</span>
     <span class="footer-right">
       <span class="auto-dot"></span>
       <span id="auto-refresh-hint">60s 后自动刷新</span>
@@ -712,7 +714,11 @@
   // 工具函数：千分位格式化
   // 数字显示模式：false = 完整（1,234,567），true = 带单位（123.5万 / 1.23亿）
   // 点 KPI 数字或右上「数字」按钮切换，选择存 localStorage
-  let compactMode = localStorage.getItem('dash.compact') === '1';
+  let compactMode = false;
+  try { compactMode = localStorage.getItem('dash.compact') === '1'; } catch (e) {}
+  let loadState = 'loading';
+  const REQUEST_TIMEOUT_MS = 10000;
+  const escapeHTML = value => String(value).replace(/[&<>"']/g, c => ({'&':'&amp;', '<':'&lt;', '>':'&gt;', '"':'&quot;', "'":'&#39;'}[c]));
 
   function fmtCn(n) {
     const v = Number(n) || 0;
@@ -744,7 +750,7 @@
   // 页脚：更新时间 + 自动刷新倒计时
   function renderFooter() {
     const timeEl = document.getElementById('last-updated');
-    if (timeEl && lastUpdated) timeEl.textContent = '更新于 ' + nowLabel(lastUpdated);
+    if (timeEl) timeEl.textContent = lastUpdated ? (loadState === 'stale' ? '旧数据 · 最后成功于 ' : '最后成功于 ') + lastUpdated.toLocaleString('zh-CN', { hour12: false }) : '尚未成功加载';
     const hintEl = document.getElementById('auto-refresh-hint');
     if (hintEl) hintEl.textContent = countdown + 's 后自动刷新';
   }
@@ -757,7 +763,7 @@
   // 额度水位：返回文案（含超限标注）与封顶后的进度百分比
   // 花费专用：金额保留两位小数，不能走整数的 fmtNum
   function limitMoney(val, limit) {
-    const cap = limit > 0 ? limit : 1;
+    const cap = limit;
     const rawPct = (val / cap) * 100;
     const pctText = '(' + rawPct.toFixed(1) + '%)';
     let html = '<span class="ls-cur">$' + val.toFixed(2) + '</span>' +
@@ -770,7 +776,8 @@
   }
 
   function limitStat(val, limit) {
-    const cap = limit > 0 ? limit : 1;
+    if (!(limit > 0)) return { html: '<span class="ls-cur">' + fmtNum(val) + '</span><span class="ls-sum"> · 未启用</span>', pct: 0, raw: 0, over: false };
+    const cap = limit;
     const rawPct = (val / cap) * 100;
     const pctText = '(' + rawPct.toFixed(1) + '%)';
     let text = fmtNum(val) + ' / ' + fmtNum(cap) + ' ' + pctText;
@@ -801,24 +808,44 @@
     drawChart();
   }
 
+  // Validate the complete render input before changing any visible data.
+  function validateData(data) {
+    const record = value => value !== null && typeof value === 'object' && !Array.isArray(value);
+    const number = value => typeof value === 'number' && Number.isFinite(value) && value >= 0;
+    const numericFields = ['requests', 'tokens', 'tokens_total', 'tokens_in', 'tokens_out', 'tokens_cached', 'tokens_uncached', 'cached', 'fail', 'cost', 'cache_hit_ratio'];
+    const validRow = row => record(row) && numericFields.every(key => row[key] === undefined || number(row[key]));
+    const strings = (row, keys) => keys.every(key => row[key] === undefined || typeof row[key] === 'string');
+    if (!record(data) || !validRow(data.today) || !validRow(data.total) || !Array.isArray(data.daily) ||
+        !data.daily.every(row => validRow(row) && strings(row, ['date'])) ||
+        (data.today.limits !== undefined && (!record(data.today.limits) || !Object.values(data.today.limits).every(number))) ||
+        (data.today.by_model !== undefined && (!record(data.today.by_model) || !Object.values(data.today.by_model).every(number))) ||
+        !strings(data.today, ['date', 'mode']) ||
+        (data.errors !== undefined && (!Array.isArray(data.errors) || !data.errors.every(row => record(row) && strings(row, ['date', 'ts', 'model', 'err'])))) ||
+        (data.missing_prices !== undefined && (!Array.isArray(data.missing_prices) || !data.missing_prices.every(name => typeof name === 'string')))) {
+      throw new Error('监控数据格式无效');
+    }
+  }
+
   // 渲染所有界面数据
   function render(data) {
-    rawData = data;
+    validateData(data);
     const today = data.today || {};
     const limits = today.limits || {};
     const total = data.total || {};
 
+    // 连接状态由取数流程维护；本地数字格式切换不能清除刷新失败提示。
     // 状态标识
     document.getElementById('gw-mode').textContent = today.mode || 'READY';
-    document.getElementById('status-dot').className = 'status-dot online';
-    document.getElementById('status-text').textContent = today.date || '已连接';
-    document.getElementById('alert-banner').classList.remove('show');
+    const missing = Array.isArray(data.missing_prices) ? data.missing_prices : [];
+    const warning = document.getElementById('price-warning');
+    warning.textContent = missing.length ? '缺价提醒：近7日查询范围内以下模型缺少价格，估算金额不完整；未知价格不代表免费：' + missing.join('、') : '';
+    warning.style.display = missing.length ? 'block' : 'none';
 
     // 1. KPI：今日花费
     const todayCost = typeof today.cost === 'number' ? today.cost : 0;
     const totalCost = typeof total.cost === 'number' ? total.cost : todayCost;
     document.getElementById('kpi-cost').textContent = '$' + todayCost.toFixed(todayCost >= 1 ? 4 : 4);
-    document.getElementById('kpi-cost-sub').textContent = '7日累计: $' + totalCost.toFixed(2);
+    document.getElementById('kpi-cost-sub').textContent = '近7日估算累计: $' + totalCost.toFixed(2);
 
     // 2. KPI：今日 Tokens
     const tokTotal = today.tokens_total || today.tokens || 0;
@@ -830,9 +857,9 @@
     // 3. KPI：今日请求数
     const reqs = today.requests || 0;
     const fails = today.fail || 0;
-    const successRatio = reqs > 0 ? (((reqs - fails) / reqs) * 100).toFixed(1) : '100.0';
+    const successRatio = reqs > 0 ? (((reqs - fails) / reqs) * 100).toFixed(1) : null;
     document.getElementById('kpi-reqs').textContent = fmtNum(reqs);
-    document.getElementById('kpi-reqs-sub').textContent = '失败: ' + fails + ' 次 · 成功率: ' + successRatio + '%';
+    document.getElementById('kpi-reqs-sub').textContent = '失败: ' + fails + ' 次 · 成功率: ' + (successRatio === null ? '—（今日暂无调用）' : successRatio + '%');
 
     // 4. KPI：缓存命中率
     const hitRatio = typeof today.cache_hit_ratio === 'number' ? (today.cache_hit_ratio * 100).toFixed(1) : '0.0';
@@ -841,9 +868,7 @@
     document.getElementById('kpi-cache-sub').textContent = '已省: ' + fmtCompact(cachedTokens) + ' tokens';
 
     // 5. 限额水位
-    if (limits.rpm) {
-      document.getElementById('limit-rpm-tag').textContent = '限流: ' + limits.rpm + ' RPM · 硬限额 ' + (limits.hard_multiplier || 3) + 'x';
-    }
+    document.getElementById('limit-rpm-tag').textContent = '限流: ' + (limits.rpm > 0 ? limits.rpm + ' RPM' : '未启用') + ' · 硬限额: ' + (limits.hard_multiplier > 0 ? limits.hard_multiplier + 'x' : '未启用');
 
     // 今日花费 水位（主口径：按钱算比按 token 算合理）
     const costVal = typeof today.cost === 'number' ? today.cost : 0;
@@ -869,8 +894,8 @@
 
     // 未命中 Token 水位
     const uncachedVal = today.tokens_uncached || 0;
-    const uncachedLimit = limits.daily_uncached || 1;
-    const uncachedPct = Math.min(100, (uncachedVal / uncachedLimit) * 100);
+    const uncachedLimit = limits.daily_uncached || 0;
+    const uncachedPct = limitStat(uncachedVal, uncachedLimit).pct;
     setHTML(document.getElementById('stat-uncached'), limitStat(uncachedVal, uncachedLimit).html);
     const barUncached = document.getElementById('bar-uncached');
     barUncached.style.width = uncachedPct + '%';
@@ -879,8 +904,8 @@
 
     // 总 Token 水位
     const tokensVal = tokTotal;
-    const tokensLimit = limits.daily_tokens || 1;
-    const tokensPct = Math.min(100, (tokensVal / tokensLimit) * 100);
+    const tokensLimit = limits.daily_tokens || 0;
+    const tokensPct = limitStat(tokensVal, tokensLimit).pct;
     setHTML(document.getElementById('stat-tokens'), limitStat(tokensVal, tokensLimit).html);
     const barTokens = document.getElementById('bar-tokens');
     barTokens.style.width = tokensPct + '%';
@@ -888,8 +913,8 @@
     barTokens.style.color = tokensPct > 90 ? 'var(--rose)' : (tokensPct > 70 ? 'var(--amber)' : 'var(--cyan)');
 
     // 请求数水位
-    const reqLimit = limits.daily_requests || 1;
-    const reqPct = Math.min(100, (reqs / reqLimit) * 100);
+    const reqLimit = limits.daily_requests || 0;
+    const reqPct = limitStat(reqs, reqLimit).pct;
     setHTML(document.getElementById('stat-reqs'), limitStat(reqs, reqLimit).html);
     const barReqs = document.getElementById('bar-reqs');
     barReqs.style.width = reqPct + '%';
@@ -914,7 +939,7 @@
         html += `
           <div class="model-row">
             <div class="model-meta">
-              <span class="model-name" title="${name}">${name}</span>
+              <span class="model-name" title="${escapeHTML(name)}">${escapeHTML(name)}</span>
               <span class="model-stats">${fmtNum(count)} 次 (${pctOfTotal}%)</span>
             </div>
             <div class="model-bar-bg">
@@ -937,7 +962,7 @@
       setHTML(errorListEl, `
         <div class="empty-state">
           <svg viewBox="0 0 24 24"><path d="M22 11.08V12a10 10 0 1 1-5.93-9.14"/><polyline points="22 4 12 14.01 9 11.01"/></svg>
-          <span>今日运行顺畅，无错误</span>
+          <span>${reqs ? '查询范围内暂无错误记录' : '今日暂无调用；查询范围内暂无错误记录'}</span>
         </div>
       `);
     } else {
@@ -946,12 +971,12 @@
       let errHtml = '';
       errors.slice(0, 8).forEach(err => {
         const timeStr = (err.date ? err.date + ' ' : '') + (err.ts || '');
-        const cleanMsg = (err.err || '未知错误').replace(/</g, '&lt;').replace(/>/g, '&gt;');
+        const cleanMsg = escapeHTML(err.err || '未知错误');
         errHtml += `
           <div class="error-item">
             <div class="error-top">
-              <span class="error-tag">${err.model || 'gateway'}</span>
-              <span class="error-time">${timeStr}</span>
+              <span class="error-tag">${escapeHTML(err.model || 'gateway')}</span>
+              <span class="error-time">${escapeHTML(timeStr)}</span>
             </div>
             <div class="error-msg" title="${cleanMsg}">${cleanMsg}</div>
           </div>
@@ -961,13 +986,14 @@
     }
 
     // 8. 绘制趋势图
-    drawChart();
+    drawChart(data);
+    rawData = data;
   }
 
   // 手绘 Canvas 趋势图
-  function drawChart() {
+  function drawChart(data = rawData) {
     const canvas = document.getElementById('trendChart');
-    if (!canvas || !rawData) return;
+    if (!canvas || !data) return;
     const ctx = canvas.getContext('2d');
     const dpr = window.devicePixelRatio || 1;
     const rect = canvas.getBoundingClientRect();
@@ -981,7 +1007,7 @@
     ctx.clearRect(0, 0, width, height);
 
     // 提取近 7 日数据并倒序排序（从早到晚）
-    let dailyList = (rawData.daily || []).slice().reverse();
+    let dailyList = (data.daily || []).slice().reverse();
     if (dailyList.length === 0) {
       chartPoints = [];
       ctx.fillStyle = '#64748b';
@@ -1232,14 +1258,14 @@
 
       const d = closest.data;
       if (closest.state === 'nodata') {
-        tooltip.innerHTML = '<div style="font-weight:600; color:#38bdf8; margin-bottom:3px;">' + d.date + '</div><div>无数据（当天代理未运行）</div>';
+        tooltip.innerHTML = '<div style="font-weight:600; color:#38bdf8; margin-bottom:3px;">' + escapeHTML(d.date) + '</div><div>无数据（当天代理未运行）</div>';
         return;
       }
       tooltip.innerHTML = `
-        <div style="font-weight:600; color:#38bdf8; margin-bottom:3px;">${d.date}</div>
+        <div style="font-weight:600; color:#38bdf8; margin-bottom:3px;">${escapeHTML(d.date)}</div>
         <div>Tokens: <b>${fmtNum(d.tokens)}</b></div>
         <div>请求: <b>${fmtNum(d.requests)} 次</b> (失败: ${d.fail || 0})</div>
-        <div>花费: <b>$${Number(d.cost || 0).toFixed(4)}</b></div>
+        <div>估算花费: <b>$${Number(d.cost || 0).toFixed(4)}</b></div>
         <div>缓存: <b>${fmtNum(d.cached || 0)}</b></div>
       `;
       if (closest.state === 'idle') {
@@ -1259,40 +1285,53 @@
   });
 
   // 核心取数逻辑与兜底异常处理
-  function fetchData(options) {
+  async function fetchData(options) {
     if (isFetching) return;
     isFetching = true;
     resetCountdown();
-
-    // 自动刷新走静默模式：不切换状态点、不出现整页闪烁
-    const silent = !!(options && options.auto);
     const dot = document.getElementById('status-dot');
     const statusText = document.getElementById('status-text');
-    if (!silent) {
+    const controller = new AbortController();
+    let timeout;
+    if (loadState !== 'stale') {
       dot.className = 'status-dot loading';
-      statusText.textContent = '同步中...';
+      statusText.textContent = rawData ? '刷新中（显示上次数据）' : '加载中…';
     }
-
-    fetch('/stats?days=7')
-      .then(response => {
-        if (!response.ok) throw new Error('HTTP ' + response.status);
-        return response.json();
-      })
-      .then(data => {
-        render(data);
-        lastUpdated = new Date();
-        renderFooter();
-        isFetching = false;
-      })
-      .catch(err => {
-        isFetching = false;
-        // 优雅降级：报错不白屏，显示错误 Banner
-        dot.className = 'status-dot error';
-        statusText.textContent = '连接中断';
-        const banner = document.getElementById('alert-banner');
-        document.getElementById('alert-msg').textContent = '无法获取网关监控数据：' + err.message + '。请检查本地 127.0.0.1:4000 网关进程是否正常。';
-        banner.classList.add('show');
-      });
+    try {
+      // Race also bounds JSON parsing, even when a fetch implementation ignores abort.
+      const data = await Promise.race([
+        (async () => {
+          const response = await fetch('/stats?days=7', { signal: controller.signal });
+          if (!response.ok) throw new Error('HTTP ' + response.status);
+          const result = await response.json();
+          validateData(result);
+          return result;
+        })(),
+        new Promise((_, reject) => {
+          timeout = setTimeout(() => { reject(new Error('请求超时（10秒）')); controller.abort(); }, REQUEST_TIMEOUT_MS);
+        })
+      ]);
+      render(data);
+      lastUpdated = new Date();
+      loadState = 'ready';
+      dot.className = 'status-dot online';
+      statusText.textContent = (data.today.requests || 0) > 0 ? '已加载' : '已连接 · 今日暂无调用';
+      document.getElementById('alert-banner').classList.remove('show');
+    } catch (err) {
+      loadState = lastUpdated ? 'stale' : 'error';
+      dot.className = 'status-dot error';
+      statusText.textContent = lastUpdated ? '刷新失败 · 旧数据' : '首次加载失败';
+      document.getElementById('alert-msg').textContent = '无法获取网关监控数据：' + err.message + (lastUpdated ? '。当前保留上次成功数据，最后成功于 ' + lastUpdated.toLocaleString('zh-CN', { hour12: false }) + '。' : '。尚无可用数据，请重试连接。');
+      document.getElementById('alert-banner').classList.add('show');
+      if (!lastUpdated) {
+        document.getElementById('model-list').textContent = '加载失败，暂无可用模型数据';
+        document.getElementById('error-list').textContent = '加载失败，错误记录未知';
+      }
+    } finally {
+      clearTimeout(timeout);
+      isFetching = false;
+      renderFooter();
+    }
   }
 
   // 页面就绪自动拉取
