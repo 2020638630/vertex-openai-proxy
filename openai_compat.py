@@ -16,7 +16,7 @@ import json
 import logging
 import os
 from typing import Any, Dict, Iterator, List, Optional, Tuple
-from urllib.parse import urlparse
+from urllib.parse import quote, urlparse
 
 import httpx
 from dotenv import dotenv_values
@@ -145,11 +145,17 @@ def _api_key(cfg: Dict[str, Any]) -> str:
     return (cfg.get("api_key") or "").strip()
 
 
+def _env_value(name: str) -> str:
+    values = _env_file_values()
+    return (values[name] if name in values else os.getenv(name, "")).strip()
+
+
 def _headers(cfg: Dict[str, Any]) -> Dict[str, str]:
     key = _api_key(cfg)
     headers = {"Content-Type": "application/json"}
     if key:
-        headers["Authorization"] = "Bearer " + key
+        header = cfg.get("api_key_header") or "Authorization"
+        headers[header] = "Bearer " + key if header.lower() == "authorization" else key
     for k, v in (cfg.get("headers") or {}).items():
         headers[str(k)] = str(v).replace("{key}", key)
     return headers
@@ -193,7 +199,14 @@ def map_usage(usage: Any) -> Dict[str, int]:
 
 
 def _url(cfg: Dict[str, Any]) -> str:
-    return (cfg.get("base_url") or "").rstrip("/") + "/chat/completions"
+    base = (cfg.get("base_url") or "").rstrip("/")
+    if "{project}" in base:
+        project_env = cfg.get("project_env") or "GOOGLE_CLOUD_PROJECT"
+        project = _env_value(project_env)
+        if not project:
+            raise ValueError("Vertex MaaS 需要配置 %s" % project_env)
+        base = base.replace("{project}", quote(project, safe=""))
+    return base + "/chat/completions"
 
 
 def _proxy_for(url: str, cfg: Optional[Dict[str, Any]] = None) -> Optional[str]:

@@ -126,6 +126,7 @@ DEFAULT_MODEL = os.getenv("DEFAULT_MODEL", "gemini-2.5-pro")
 
 # 客户端下拉列表里能看到的模型（已实测当前 Key + project/location=global 可用）
 MODELS = [
+    "deepseek-v4.1-flash-maas",
     "gemini-4-carbon",
     "gemini-4-argon",
     "gemini-3.8-flash",
@@ -147,6 +148,9 @@ MODELS = [
 
 # 常见但当前项目不可用的名字 -> 自动改写到可用模型，避免客户端硬编码 404
 MODEL_ALIASES = {
+    "deepseek-v4.1-flash-maas": "vertex-maas/deepseek-ai/deepseek-v4.1-flash-maas",
+    "deepseek-ai/deepseek-v4.1-flash-maas": "vertex-maas/deepseek-ai/deepseek-v4.1-flash-maas",
+    "vertex-maas/deepseek-v4.1-flash-maas": "vertex-maas/deepseek-ai/deepseek-v4.1-flash-maas",
     "gemini-2.0-flash": "gemini-2.5-flash",
     "gemini-2.0-flash-lite": "gemini-2.5-flash-lite",
     "gemini-2.0-flash-001": "gemini-2.5-flash",

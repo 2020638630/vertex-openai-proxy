@@ -68,6 +68,30 @@ stop_proxy.bat              :: 核验本项目进程身份后停止（端口默�
 | API Key | 随便填（如 `sk-vertex-local`，本代理不校验） |
 | 模型 | `gemini-4-carbon` / `gemini-4-argon` / `gemini-3.8-flash` / `gemini-2.5-pro` |
 
+### DeepSeek-V4.1-Flash（Vertex MaaS）
+
+使用短名 `deepseek-v4.1-flash-maas`，或在模型列表选择完整名称
+`vertex-maas/deepseek-ai/deepseek-v4.1-flash-maas`。两者归一到完整名称，
+经 Google `global/endpoints/openapi/chat/completions` 调用，账本的 `provider` 为 `vertex-maas`。
+`DeepSeek-V4.1-Flash`（大写且没有 `-maas` 后缀）仍匹配原有 AMD 通道。
+
+无需新增 Key：本通道复用 `.env` 中的 `GEMINI_API_KEY`，用 `x-goog-api-key` 请求头鉴权，
+项目取 `GOOGLE_CLOUD_PROJECT`。Key 与项目支持热读取；这里的 API Key 用法已在本机账号实测，
+不保证其他账号具有同样的模型访问权限。Gemini 仍使用原有原生通道。
+
+2026-11-12 核对的 [Google Cloud 价格](https://cloud.google.com/model-garden/partner-models/pricing?hl=en)：
+每百万 token 输入 **$0.30**、输出 **$1.20**、缓存命中输入 **$0.03**。
+该模型已配置独立价格，不使用 AMD/NVIDIA 的本地零价记录，也不预扣 Google Cloud 赠金。
+实际抵扣以 Cloud Billing 为准。
+
+模型处于 Preview，[官方模型说明](https://docs.cloud.google.com/gemini-enterprise-agent-platform/models/maas/deepseek/deepseek-v41-flash)
+目前承诺端点至少可用至 2026-11-28，可能延长。通用兼容通道支持流式及工具历史透传；
+项目代码不为该模型执行 Gemini 格式转换。
+
+2026-11-12 经本地网关实测：流式文本约 2.53 秒、流式 `add_numbers(17, 25)` 工具调用约
+1.90 秒、回传工具结果后非流式回答 `42` 约 1.05 秒。三次均为 HTTP 200，流式收到
+`[DONE]`，并返回 usage；延迟仅为本次小请求的测量值。
+
 ### Gemini 4 Carbon（Vertex）
 
 客户端填写 `gemini-4-carbon`，走 Vertex 原生通道，已登记到 `/v1/models`。

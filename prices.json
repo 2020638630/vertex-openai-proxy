@@ -54,6 +54,12 @@
     "in": 0.1,
     "out": 0.4
   },
+  "vertex-maas/deepseek-ai/deepseek-v4.1-flash-maas": {
+    "in": 0.3,
+    "out": 1.2,
+    "cached_in": 0.03,
+    "_note": "2026-11-12 核对 https://cloud.google.com/model-garden/partner-models/pricing?hl=en ：Vertex DeepSeek-V4.1-Flash，美元/百万token，不预扣账户赠金。别名统一归一到此模型记账。"
+  },
   "deepseek/deepseek-flash": {
     "in": 0.3,
     "out": 1.2,
