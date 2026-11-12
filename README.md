@@ -66,7 +66,28 @@ stop_proxy.bat              :: 核验本项目进程身份后停止（端口默�
 | Base URL | `http://127.0.0.1:4000/v1` |
 | API 格式 | Chat Completions |
 | API Key | 随便填（如 `sk-vertex-local`，本代理不校验） |
-| 模型 | `gemini-4-argon` / `gemini-3.8-flash` / `gemini-2.5-pro` |
+| 模型 | `gemini-4-carbon` / `gemini-4-argon` / `gemini-3.8-flash` / `gemini-2.5-pro` |
+
+### Gemini 4 Carbon（Vertex）
+
+客户端填写 `gemini-4-carbon`，走 Vertex 原生通道，已登记到 `/v1/models`。
+截至 2026-11-12，官方支持 `global`，本项目按该区域的 Standard PayGo 标准价估算：
+输入 **$4**、缓存命中输入 **$0.20**、输出（含思考）**$20** / 百万 token。
+缓存价单独配置为 `cached_in`，覆盖全局缓存折扣。
+
+单价来源：[Google Cloud 价格表](https://cloud.google.com/model-garden/pricing)。
+截至 2026-11-30 的促销以净支出返还额度形式实现，本地估算**不预扣促销返还或账户赠金**；
+实际可抵扣范围、余额和最终费用以 Cloud Billing 为准。该价格仅对应 Global Standard，
+使用非 Global、Priority 或 Batch 时须另行核对价格。
+
+2026-11-12 经本地代理 → Vertex Global 实测：非流式文本返回 `OK`；流式文本正常返回并以
+`[DONE]` 结束；流式生成 `add_numbers(17, 25)` 工具调用，回传结果后非流式回答 `42`，
+验证了工具历史签名还原。工具生成与回传各约 4 秒；首次流式文本因 TLS 重试耗时约 70 秒，
+不作为正常响应速度参考。
+
+本次实测 SDK 为 `google-genai==2.31.0`，未升级依赖；上述基础请求通过，
+不代表已支持官方新版 SDK 的长输出续传等新功能。模型规格见
+[官方说明](https://docs.cloud.google.com/gemini-enterprise-agent-platform/models/gemini/4-carbon)。
 
 ## 鉴权模式
 

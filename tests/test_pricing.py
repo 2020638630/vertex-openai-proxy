@@ -4,6 +4,7 @@
 from __future__ import annotations
 
 import json
+from pathlib import Path
 import types as pytypes
 
 import pytest
@@ -132,3 +133,18 @@ def test_cny_price_is_converted_to_usd(tmp_path, monkeypatch):
 def test_openrouter_free_suffix_is_zero_cost():
     prices = {"whatever": {"in": 1.0, "out": 2.0}}
     assert cost_of(prices, "minimax/x:free", 1_000_000, 1_000_000) == 0.0
+
+
+def test_carbon_standard_price_and_cached_input(tmp_path, monkeypatch):
+    monkeypatch.setenv("PRICES_FILE", str(Path(vp.__file__).with_name("prices.json")))
+    prices = load_prices()
+    assert prices["gemini-4-carbon"] == {"in": 4.0, "out": 20.0, "cached_in": 0.2}
+    assert cost_of(prices, "gemini-4-carbon", 1_000_000, 0) == 4.0
+    assert cost_of(prices, "gemini-4-carbon", 0, 1_000_000) == 20.0
+    assert cost_of(prices, "gemini-4-carbon", 1_000_000, 0, cached=1_000_000) == 0.2
+    # 显式缓存价应覆盖全局90%折扣；已知价模型不再出现在missing_prices。
+    u = Usage(data_dir=str(tmp_path / "usage"))
+    u.record("gemini-4-carbon", 1_000_000, 100_000, cached=500_000)
+    data = u.stats(days=1)
+    assert data["today"]["cost"] == pytest.approx(4.1)
+    assert "gemini-4-carbon" not in data["missing_prices"]

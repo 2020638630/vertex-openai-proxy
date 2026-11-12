@@ -126,6 +126,7 @@ DEFAULT_MODEL = os.getenv("DEFAULT_MODEL", "gemini-2.5-pro")
 
 # 客户端下拉列表里能看到的模型（已实测当前 Key + project/location=global 可用）
 MODELS = [
+    "gemini-4-carbon",
     "gemini-4-argon",
     "gemini-3.8-flash",
     "gemini-3.7-flash",

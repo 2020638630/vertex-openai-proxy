@@ -30,3 +30,12 @@ def test_unknown_model_has_no_fake_numbers():
 def test_provider_models_are_exposed_with_prefix():
     entry = vp._model_entry("glm/glm-4.5-air", "glm", 0)
     assert entry["context_window"] == 131072
+
+
+def test_carbon_is_listed_and_keeps_vertex_route():
+    client = TestClient(vp.app)
+    models = client.get("/v1/models").json()["data"]
+    assert sum(model["id"] == "gemini-4-carbon" for model in models) == 1
+    assert vp.normalize_model("vertex/gemini-4-carbon") == "gemini-4-carbon"
+    assert vp.compat.resolve("gemini-4-carbon") is None
+    assert client.get("/v1/models/gemini-4-carbon").status_code == 200
