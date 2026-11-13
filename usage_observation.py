@@ -127,6 +127,53 @@ def _field(source: Any, name: str) -> Any:
     return source.get(name) if isinstance(source, dict) else getattr(source, name, None)
 
 
+class StreamToolCounter:
+    """Count observed tool calls, rather than their SSE argument fragments."""
+
+    def __init__(self) -> None:
+        self.identities: dict[tuple, object] = {}
+        self.calls: set[object] = set()
+
+    def update(self, choices: list) -> int:
+        for position, choice in enumerate(choices):
+            if not isinstance(choice, dict):
+                continue
+            choice_index = choice.get("index", position)
+            if not self._index(choice_index):
+                choice_index = position
+            delta = choice.get("delta")
+            if not isinstance(delta, dict):
+                continue
+            for call in delta.get("tool_calls") or []:
+                if not isinstance(call, dict):
+                    continue
+                keys = []
+                if self._index(call.get("index")):
+                    keys.append((choice_index, "index", call["index"]))
+                if isinstance(call.get("id"), str) and call["id"]:
+                    keys.append((choice_index, "id", call["id"]))
+                if not keys:
+                    # An unidentifiable continuation cannot establish a new call.
+                    continue
+                known = {self.identities[key] for key in keys if key in self.identities}
+                token = next(iter(known)) if known else object()
+                if len(known) > 1:
+                    # A later frame can link an earlier ID-only frame to an
+                    # index-only one. Merge aliases without counting it twice.
+                    for key, value in self.identities.items():
+                        if value in known:
+                            self.identities[key] = token
+                    self.calls.difference_update(known)
+                self.calls.add(token)
+                for key in keys:
+                    self.identities[key] = token
+        return len(self.calls)
+
+    @staticmethod
+    def _index(value: Any) -> bool:
+        return isinstance(value, int) and not isinstance(value, bool) and value >= 0
+
+
 class UsageSnapshot:
     """Merge cumulative snapshots by field presence, within ONE upstream call.
 

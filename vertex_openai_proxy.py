@@ -47,7 +47,12 @@ from pydantic import BaseModel, ConfigDict
 
 from sanitizer import Sanitizer, StreamRestorer
 from usage import BudgetExceeded, Usage
-from usage_observation import RequestObservation, UsageSnapshot, request_summary
+from usage_observation import (
+    RequestObservation,
+    StreamToolCounter,
+    UsageSnapshot,
+    request_summary,
+)
 
 try:  # anthropic 是可选依赖：没装也不影响 Gemini 链路
     import claude_adapter
@@ -1592,6 +1597,7 @@ async def _compat_completions(
         return JSONResponse(data)
 
     # ---------------- 流式 ----------------
+    tool_counter = StreamToolCounter()
     try:
         gen = compat.iter_chunks(cfg, payload)
         first = await run_in_threadpool(next, gen, None)
@@ -1602,6 +1608,7 @@ async def _compat_completions(
 
     if isinstance(first, dict):
         observation.snapshot.merge(first.get("usage"))
+        observation.tools = tool_counter.update(first.get("choices") or [])
 
     def event_stream():
         restorer = StreamRestorer(san)
@@ -1610,6 +1617,7 @@ async def _compat_completions(
             for chunk in chunks:
                 if not isinstance(chunk, dict):
                     continue
+                observation.tools = tool_counter.update(chunk.get("choices") or [])
                 if isinstance(chunk.get("usage"), dict):
                     observation.snapshot.merge(chunk["usage"])
                     original_usage = chunk["usage"]
