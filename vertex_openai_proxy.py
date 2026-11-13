@@ -24,6 +24,7 @@ import random
 import re
 import socket
 import sys
+import threading
 import time
 import uuid
 from collections import OrderedDict
@@ -34,6 +35,7 @@ from dotenv import load_dotenv
 # 必须早于读取环境变量，且 override=True 让 .env 覆盖 shell 里的空值
 load_dotenv(override=True)
 
+import anyio
 import httpx
 from fastapi import FastAPI, Request
 from fastapi.middleware.cors import CORSMiddleware
@@ -45,6 +47,7 @@ from pydantic import BaseModel, ConfigDict
 
 from sanitizer import Sanitizer, StreamRestorer
 from usage import BudgetExceeded, Usage
+from usage_observation import RequestObservation, UsageSnapshot, request_summary
 
 try:  # anthropic 是可选依赖：没装也不影响 Gemini 链路
     import claude_adapter
@@ -166,10 +169,21 @@ MODEL_ALIASES = {
 # 3.8-flash / 4-argon 要求回传的 functionCall 必须带原始 thought_signature，
 # 但 OpenAI 协议里没有这个字段，客户端回传历史时必然丢失。
 # 这里在网关内按 tool_call_id 记住原始 part，回传时原样塞回去。
-# 缓存落盘到 data/sig-cache.jsonl，启动恢复最近 2000 条；缺失记录按下方逻辑降级。
+# 缓存落盘到 data/sig-cache.jsonl，容量由 SIG_CACHE_MAX 配置；缺失记录按下方逻辑降级。
 # --------------------------------------------------------------------------
 _SIG_CACHE: "OrderedDict[str, Any]" = OrderedDict()
-_SIG_CACHE_MAX = 2000
+
+
+def _sig_capacity() -> int:
+    try:
+        value = int(os.getenv("SIG_CACHE_MAX", "2000"))
+        return value if value > 0 else 2000
+    except ValueError:
+        return 2000
+
+
+_SIG_CACHE_MAX = _sig_capacity()
+_SIG_LOCK = threading.RLock()
 _SIG_FILE = os.getenv("SIG_CACHE_FILE") or os.path.join(
     os.path.dirname(os.path.abspath(__file__)), "data", "sig-cache.jsonl"
 )
@@ -201,20 +215,24 @@ def _load_sig_cache() -> None:
     try:
         if not os.path.exists(_SIG_FILE):
             return
-        with open(_SIG_FILE, encoding="utf-8") as f:
-            lines = f.readlines()[-_SIG_CACHE_MAX:]
-        for line in lines:
-            line = line.strip()
-            if not line:
-                continue
-            try:
-                rec = json.loads(line)
-                # 老记录没有 backend 字段，都是 Vertex 产出的
-                _SIG_CACHE[_sig_key(rec["id"], rec.get("backend") or "vertex")] = (
-                    _load_part(rec["part"])
-                )
-            except Exception:
-                continue
+        with _SIG_LOCK:
+            with open(_SIG_FILE, encoding="utf-8") as f:
+                for line in f:
+                    if not line.strip():
+                        continue
+                    try:
+                        rec = json.loads(line)
+                        if isinstance(rec.get("evicted"), str):
+                            _SIG_CACHE.pop(rec["evicted"], None)
+                            continue
+                        # 老记录没有 backend 字段，都是 Vertex 产出的
+                        key = _sig_key(rec["id"], rec.get("backend") or "vertex")
+                        _SIG_CACHE[key] = _load_part(rec["part"])
+                        _SIG_CACHE.move_to_end(key)
+                        while len(_SIG_CACHE) > _SIG_CACHE_MAX:
+                            _SIG_CACHE.popitem(last=False)
+                    except Exception:
+                        continue
         log.info("已恢复 %d 条工具调用签名缓存", len(_SIG_CACHE))
     except Exception as exc:
         log.warning("恢复签名缓存失败: %s", exc)
@@ -225,43 +243,85 @@ def _sig_key(call_id: str, backend: str) -> str:
     return "%s:%s" % (backend or "vertex", call_id)
 
 
-def _remember_part(call_id: str, part: Any, backend: str = "vertex") -> None:
+def _cached_part(
+    call_id: str,
+    backend: str,
+    observation: Optional[RequestObservation] = None,
+) -> Any:
+    key = _sig_key(call_id, backend)
+    with _SIG_LOCK:
+        part = _SIG_CACHE.get(key)
+        if part is not None:
+            _SIG_CACHE.move_to_end(key)
+    if observation is not None:
+        observation.signature_event("lookups")
+        observation.signature_event("hits" if part is not None else "misses")
+    return part
+
+
+def _remember_part(
+    call_id: str,
+    part: Any,
+    backend: str = "vertex",
+    observation: Optional[RequestObservation] = None,
+) -> None:
     global _sig_writes
     if not call_id or part is None:
         return
     key = _sig_key(call_id, backend)
-    _SIG_CACHE[key] = part
-    _SIG_CACHE.move_to_end(key)
-    while len(_SIG_CACHE) > _SIG_CACHE_MAX:
-        _SIG_CACHE.popitem(last=False)
-    # 落盘：重启后 3.8-flash / 4-argon 的旧对话才还能续
-    try:
-        os.makedirs(os.path.dirname(_SIG_FILE), exist_ok=True)
-        with open(_SIG_FILE, "a", encoding="utf-8") as f:
-            f.write(
-                json.dumps(
-                    {"id": call_id, "backend": backend, "part": _dump_part(part)},
-                    ensure_ascii=False,
+    with _SIG_LOCK:
+        _SIG_CACHE[key] = part
+        _SIG_CACHE.move_to_end(key)
+        evicted_keys = []
+        while len(_SIG_CACHE) > _SIG_CACHE_MAX:
+            evicted_key, _ = _SIG_CACHE.popitem(last=False)
+            evicted_keys.append(evicted_key)
+        if observation is not None:
+            observation.signature_event("evictions", len(evicted_keys))
+        # 落盘：重启后 3.8-flash / 4-argon 的旧对话才还能续
+        try:
+            os.makedirs(os.path.dirname(os.path.abspath(_SIG_FILE)), exist_ok=True)
+            with open(_SIG_FILE, "a", encoding="utf-8") as f:
+                # 读取会刷新内存 LRU，因此仅凭磁盘追加顺序无法还原实际成员。
+                # 先持久化实际逐出，再添加新 part；重放无需保存每次纯读取。
+                records = [{"evicted": key} for key in evicted_keys]
+                records.append(
+                    {"id": call_id, "backend": backend, "part": _dump_part(part)}
                 )
-                + "\n"
-            )
-        _sig_writes += 1
-        if _sig_writes % 500 == 0:  # 定期截断，避免无限增长
-            _compact_sig_file()
-    except Exception as exc:
-        log.warning("写入签名缓存失败: %s", exc)
+                f.write(
+                    "".join(
+                        json.dumps(record, ensure_ascii=False) + "\n"
+                        for record in records
+                    )
+                )
+            _sig_writes += 1
+            if _sig_writes % 500 == 0:  # 定期截断，避免无限增长
+                _compact_sig_file()
+        except Exception as exc:
+            log.warning("写入签名缓存失败: %s", exc)
 
 
 def _compact_sig_file() -> None:
-    try:
-        with open(_SIG_FILE, encoding="utf-8") as f:
-            lines = f.readlines()[-_SIG_CACHE_MAX:]
-        tmp = _SIG_FILE + ".tmp"
-        with open(tmp, "w", encoding="utf-8") as f:
-            f.writelines(lines)
-        os.replace(tmp, _SIG_FILE)
-    except Exception:
-        pass
+    with _SIG_LOCK:
+        try:
+            tmp = _SIG_FILE + ".tmp"
+            with open(tmp, "w", encoding="utf-8") as f:
+                for key, part in _SIG_CACHE.items():
+                    backend, call_id = key.split(":", 1)
+                    f.write(
+                        json.dumps(
+                            {
+                                "id": call_id,
+                                "backend": backend,
+                                "part": _dump_part(part),
+                            },
+                            ensure_ascii=False,
+                        )
+                        + "\n"
+                    )
+            os.replace(tmp, _SIG_FILE)
+        except Exception as exc:
+            log.warning("压缩签名缓存失败: %s", exc)
 
 
 _load_sig_cache()
@@ -607,6 +667,7 @@ def build_contents(
     messages: List[Dict[str, Any]],
     backend: str = "vertex",
     require_sig: bool = False,
+    observation: Optional[RequestObservation] = None,
 ) -> Tuple[Optional[types.Content], List[types.Content]]:
     """返回 (system_instruction, contents)，含 tool_calls / tool 结果的双向映射
 
@@ -616,6 +677,8 @@ def build_contents(
     改为把该调用和它的结果都降级成纯文本，保住本轮的调用能力。
     """
     system_chunks: List[str] = []
+    if observation is not None:
+        observation.observe_signatures()
     contents: List[types.Content] = []
     call_id_to_name: Dict[str, str] = {}
     degraded_ids: set = set()
@@ -715,13 +778,15 @@ def build_contents(
                     fargs = {"_raw": fn.get("arguments")}
                 if not isinstance(fargs, dict):
                     fargs = {"value": fargs}
-                cached = _SIG_CACHE.get(_sig_key(str(tc.get("id") or ""), backend))
+                cached = _cached_part(str(tc.get("id") or ""), backend, observation)
                 if cached is not None:
                     # 用当初下发的原始 part，把 thought_signature 一并还原
                     call_parts.append(cached)
                 elif require_sig:
                     # 缺签名：降级成纯文本，避免模型跟着降级（见函数 docstring）
                     missed_sig += 1
+                    if observation is not None:
+                        observation.signature_event("degraded_calls")
                     cid0 = str(tc.get("id") or "")
                     if cid0:
                         degraded_ids.add(cid0)
@@ -878,7 +943,12 @@ def looks_like_text_toolcall(text: str) -> bool:
     return bool(text and _TEXT_CALL_RE.search(text[:2000]))
 
 
-def extract_tool_calls(resp: Any, backend: str = "vertex") -> List[Dict[str, Any]]:
+def extract_tool_calls(
+    resp: Any,
+    backend: str = "vertex",
+    observation: Optional[RequestObservation] = None,
+    remember: bool = True,
+) -> List[Dict[str, Any]]:
     """从 Gemini 响应里抽出 functionCall，转成 OpenAI tool_calls 结构"""
     calls: List[Dict[str, Any]] = []
     try:
@@ -892,7 +962,8 @@ def extract_tool_calls(resp: Any, backend: str = "vertex") -> List[Dict[str, Any
             continue
         args = getattr(fc, "args", None)
         call_id = "call_" + uuid.uuid4().hex[:24]
-        _remember_part(call_id, part, backend)  # 记下带 thought_signature 的原始 part
+        if remember:
+            _remember_part(call_id, part, backend, observation)
         calls.append(
             {
                 "id": call_id,
@@ -991,24 +1062,9 @@ def _finish_reason(resp: Any) -> str:
 
 
 def _usage(resp: Any) -> Dict[str, int]:
-    um = getattr(resp, "usage_metadata", None)
-    p = int(getattr(um, "prompt_token_count", 0) or 0)
-    c = int(getattr(um, "candidates_token_count", 0) or 0)
-    th = int(getattr(um, "thoughts_token_count", 0) or 0)
-    t = int(getattr(um, "total_token_count", 0) or 0) or (p + c + th)
-    # Google 按「含思考」的 token 计费，而 candidates_token_count 不含思考。
-    # 用 total - prompt 兜准，保证账本与出账口径一致（同时兼容 OpenAI 的
-    # completion_tokens 语义：推理模型的 reasoning tokens 本就计入 completion）。
-    billed_out = max(c + th, t - p if t >= p else 0)
-    # 隐式缓存命中部分：官方按输入价的 10% 计费（90% off），p 已包含这部分
-    cached = int(getattr(um, "cached_content_token_count", 0) or 0)
-    return {
-        "prompt_tokens": p,
-        "completion_tokens": billed_out,
-        "thoughts_token_count": th,
-        "cached_tokens": cached,
-        "total_tokens": p + billed_out,
-    }
+    snapshot = UsageSnapshot()
+    snapshot.merge(getattr(resp, "usage_metadata", None))
+    return snapshot.openai()
 
 
 # --------------------------------------------------------------------------
@@ -1205,7 +1261,13 @@ def _backoff(attempt: int, base: float, cap: float) -> float:
     return delay + random.uniform(0, 1)
 
 
-def _generate(client: Any, model: str, contents: Any, config: Any) -> Any:
+def _generate(
+    client: Any,
+    model: str,
+    contents: Any,
+    config: Any,
+    observation: Optional[RequestObservation] = None,
+) -> Any:
     """带退避重试的非流式调用。"""
     preflight_network()
     attempts, base, cap = _retry_cfg()
@@ -1217,6 +1279,8 @@ def _generate(client: Any, model: str, contents: Any, config: Any) -> Any:
         except Exception as exc:
             if not _retryable(exc) or i >= attempts - 1:
                 raise
+            if observation is not None and observation.scope == "single_upstream":
+                observation.scope = "retried_final_only"
             wait = _backoff(i, base, cap)
             log.warning(
                 "上游限流/故障，%.0f 秒后重试（%d/%d）: %s",
@@ -1230,7 +1294,11 @@ def _generate(client: Any, model: str, contents: Any, config: Any) -> Any:
 
 
 def _open_stream(
-    client: Any, model: str, contents: Any, config: Any
+    client: Any,
+    model: str,
+    contents: Any,
+    config: Any,
+    observation: Optional[RequestObservation] = None,
 ) -> Tuple[Any, Any]:
     """建立上游流并预取首帧：限流在这里重试，硬错误在响应头之前抛出。"""
     preflight_network()
@@ -1245,6 +1313,8 @@ def _open_stream(
         except Exception as exc:
             if not _retryable(exc) or i >= attempts - 1:
                 raise
+            if observation is not None and observation.scope == "single_upstream":
+                observation.scope = "retried_final_only"
             wait = _backoff(i, base, cap)
             log.warning(
                 "上游限流/故障，%.0f 秒后重试（%d/%d）: %s",
@@ -1265,17 +1335,24 @@ def generate_with_bridge(
     enabled: bool,
     max_rounds: int = 3,
     backend: str = "vertex",
+    observation: Optional[RequestObservation] = None,
 ) -> Any:
     """带服务端工具自动代执行的生成；遇到前端工具则原样交回客户端。"""
     work = list(contents)
     resp: Any = None
 
     for round_no in range(max_rounds + 1):
-        resp = _generate(client, model, work, config)
+        if observation is not None and round_no > 0:
+            observation.scope = "bridge_last_observed_only"
+        resp = _generate(client, model, work, config, observation)
+        if observation is not None:
+            observation.snapshot = UsageSnapshot()
+            observation.snapshot.merge(getattr(resp, "usage_metadata", None))
         if not enabled:
             return resp
 
-        calls = extract_tool_calls(resp, backend)
+        # 桥接仅探测工具，原始 part 会直接回灌；只为下发客户端的调用保存签名。
+        calls = extract_tool_calls(resp, backend, remember=False)
         if not calls:
             return resp
 
@@ -1432,34 +1509,58 @@ def _compat_err(exc: Exception, provider: str, cfg: Dict[str, Any]) -> str:
     return text
 
 
+class _ObservedStreamingResponse(StreamingResponse):
+    def __init__(self, source, observation, upstream, **kwargs):
+        self.source = source
+        self.observation = observation
+        self.upstream = upstream
+        super().__init__(source, **kwargs)
+
+    async def __call__(self, scope, receive, send):
+        try:
+            await super().__call__(scope, receive, send)
+        finally:
+            # Starlette's iterate_in_threadpool does not close its sync source
+            # on disconnect. Shield cleanup after its worker has returned.
+            with anyio.CancelScope(shield=True):
+                try:
+                    await run_in_threadpool(self.source.close)
+                finally:
+                    try:
+                        close = getattr(self.upstream, "close", None)
+                        if close:
+                            await run_in_threadpool(close)
+                    except Exception as exc:
+                        log.warning("关闭上游流失败: %s", type(exc).__name__)
+                    finally:
+                        self.observation.finish(False, "cancelled_or_disconnected")
+
+
 async def _compat_completions(
     body: Dict[str, Any],
     san: Sanitizer,
     model: str,
     routed: Any,
     stream: bool,
+    observation: RequestObservation,
 ):
     provider, upstream_model, cfg = routed
+    observation.provider = provider
+    observation.snapshot = UsageSnapshot("compat")
     payload = compat.build_payload(body, upstream_model)
     if payload.get("max_tokens") is not None:
         payload["max_tokens"] = clamp_output_tokens(payload["max_tokens"], model)
     cid = "chatcmpl-" + uuid.uuid4().hex[:24]
     created = int(time.time())
-    t0 = time.time()
 
     # ---------------- 非流式 ----------------
     if not stream:
         try:
             data = await run_in_threadpool(compat.post_json, cfg, payload)
+            observation.snapshot.merge(data.get("usage"))
         except Exception as exc:
             log.exception("compat 非流式失败")
-            USAGE.record(
-                model,
-                ms=int((time.time() - t0) * 1000),
-                ok=False,
-                error=str(exc),
-                provider=provider,
-            )
+            observation.finish(False, "upstream_error:" + type(exc).__name__)
             return _err(_compat_err(exc, provider, cfg), 502, "upstream_error")
 
         tools = 0
@@ -1473,7 +1574,9 @@ async def _compat_completions(
                     fn["arguments"] = san.restore(fn["arguments"])
                 tools += 1
         data["model"] = model
-        u = compat.map_usage(data.get("usage"))
+        observation.snapshot.merge(data.get("usage"))
+        v = observation.snapshot.values
+        u = {"in": v["in"], "out": v["out"], "cached": v["cached"]}
         log.info(
             "POST stream=False provider=%s model=%s->%s in=%d cache=%d out=%d tools=%d",
             provider,
@@ -1484,46 +1587,44 @@ async def _compat_completions(
             u["out"],
             tools,
         )
-        USAGE.record(
-            model,
-            u["in"],
-            u["out"],
-            int((time.time() - t0) * 1000),
-            ok=True,
-            tools=tools,
-            provider=provider,
-            cached=u["cached"],
-        )
+        observation.tools = tools
+        observation.finish(True)
         return JSONResponse(data)
 
     # ---------------- 流式 ----------------
-    gen = compat.iter_chunks(cfg, payload)
     try:
+        gen = compat.iter_chunks(cfg, payload)
         first = await run_in_threadpool(next, gen, None)
     except Exception as exc:
         log.exception("compat 建流失败")
-        # 4xx 多半是请求本身不被上游接受，把出站请求打出来（脱敏已在前面做过）
-        if " 4" in str(exc)[:20]:
-            try:
-                log.warning(
-                    "compat 出站请求(截断): %s",
-                    json.dumps(payload, ensure_ascii=False)[:3000],
-                )
-            except Exception:
-                pass
+        observation.finish(False, "upstream_error:" + type(exc).__name__)
         return _err(_compat_err(exc, provider, cfg), 502, "upstream_error")
+
+    if isinstance(first, dict):
+        observation.snapshot.merge(first.get("usage"))
 
     def event_stream():
         restorer = StreamRestorer(san)
-        usage = {"in": 0, "out": 0, "cached": 0}
-        finish = None
         try:
             chunks = itertools.chain([first], gen) if first is not None else gen
             for chunk in chunks:
                 if not isinstance(chunk, dict):
                     continue
-                if chunk.get("usage"):
-                    usage = compat.map_usage(chunk["usage"])
+                if isinstance(chunk.get("usage"), dict):
+                    observation.snapshot.merge(chunk["usage"])
+                    original_usage = chunk["usage"]
+                    merged_usage = observation.snapshot.openai()
+                    # Preserve provider extensions and nested usage details.
+                    for key in ("prompt_tokens_details", "completion_tokens_details"):
+                        if (
+                            isinstance(original_usage.get(key), dict)
+                            and key in merged_usage
+                        ):
+                            merged_usage[key] = {
+                                **original_usage[key],
+                                **merged_usage[key],
+                            }
+                    chunk["usage"] = {**original_usage, **merged_usage}
                 for choice in chunk.get("choices") or []:
                     delta = choice.get("delta") or {}
                     if delta.get("content"):
@@ -1532,46 +1633,25 @@ async def _compat_completions(
                         fn = tc.get("function") or {}
                         if fn.get("arguments"):
                             fn["arguments"] = san.restore(fn["arguments"])
-                    if choice.get("finish_reason"):
-                        finish = choice["finish_reason"]
                 chunk["model"] = model
                 yield _sse(chunk)
             tail = restorer.flush()
             if tail:
                 yield _sse(_chunk_obj(cid, created, model, {"content": tail}))
             yield "data: [DONE]\n\n"
-            log.info(
-                "POST stream=True provider=%s model=%s->%s in=%d cache=%d out=%d",
-                provider,
-                model,
-                upstream_model,
-                usage["in"],
-                usage["cached"],
-                usage["out"],
-            )
-            USAGE.record(
-                model,
-                usage["in"],
-                usage["out"],
-                int((time.time() - t0) * 1000),
-                ok=True,
-                provider=provider,
-                cached=usage["cached"],
-            )
+            observation.finish(True)
         except Exception as exc:
             log.exception("compat 流式失败")
-            USAGE.record(
-                model,
-                ms=int((time.time() - t0) * 1000),
-                ok=False,
-                error=str(exc),
-                provider=provider,
-            )
+            observation.finish(False, "upstream_error:" + type(exc).__name__)
             yield _sse({"error": {"message": _compat_err(exc, provider, cfg)}})
             yield "data: [DONE]\n\n"
+        finally:
+            observation.finish(False, "cancelled_or_disconnected")
 
-    return StreamingResponse(
+    return _ObservedStreamingResponse(
         event_stream(),
+        observation,
+        gen,
         media_type="text/event-stream",
         headers={"Cache-Control": "no-cache", "X-Accel-Buffering": "no"},
     )
@@ -1622,16 +1702,24 @@ def _claude_err(exc: Exception) -> str:
 
 
 async def _claude_completions(
-    body: Dict[str, Any], san: Sanitizer, model: str, stream: bool
+    body: Dict[str, Any],
+    san: Sanitizer,
+    model: str,
+    stream: bool,
+    observation: RequestObservation,
 ):
-    t0 = time.time()
+    observation.provider = "claude"
+    observation.snapshot = UsageSnapshot("compat")
+    observation.scope = "claude_adapter_terminal_only"
     if claude_adapter is None:
+        observation.finish(False, "config_error")
         return _err(
             '未安装 anthropic SDK：pip install "anthropic[vertex]"', 500, "config_error"
         )
     try:
         client = claude_adapter.get_client()
     except Exception as exc:
+        observation.finish(False, "config_error:" + type(exc).__name__)
         return _err(str(exc), 500, "config_error")
 
     kwargs = claude_adapter.build_kwargs(body, model)
@@ -1643,6 +1731,7 @@ async def _claude_completions(
         try:
             resp = await run_in_threadpool(claude_adapter.create, client, kwargs)
         except Exception as exc:
+            observation.finish(False, "upstream_error:" + type(exc).__name__)
             log.exception("Claude 非流式失败")
             return _err(_claude_err(exc), 502, "upstream_error")
 
@@ -1657,16 +1746,19 @@ async def _claude_completions(
             model,
             len(msg.get("tool_calls") or []),
         )
-        u = payload.get("usage") or {}
-        USAGE.record(
-            model,
-            u.get("prompt_tokens", 0),
-            u.get("completion_tokens", 0),
-            int((time.time() - t0) * 1000),
-            ok=True,
-            tools=len(msg.get("tool_calls") or []),
-            provider="claude",
+        native_usage = getattr(resp, "usage", None)
+        # Preserve this adapter's existing input/output semantics. Anthropic
+        # cache_read tokens are additional to input_tokens, not its subset.
+        observation.snapshot.merge(
+            {
+                key: getattr(native_usage, field, None)
+                for key, field in (("in", "input_tokens"), ("out", "output_tokens"))
+            }
+            if native_usage is not None
+            else None
         )
+        observation.tools = len(msg.get("tool_calls") or [])
+        observation.finish(True)
         return JSONResponse(payload)
 
     # ---------------- 流式 ----------------
@@ -1674,13 +1766,13 @@ async def _claude_completions(
     try:
         first = await run_in_threadpool(next, gen, None)
     except Exception as exc:
+        observation.finish(False, "upstream_error:" + type(exc).__name__)
         log.exception("Claude 建流失败")
         return _err(_claude_err(exc), 502, "upstream_error")
 
     def event_stream():
         restorer = StreamRestorer(san)
         finish = "stop"
-        claude_usage: Dict[str, int] = {}
         try:
             events = itertools.chain([first], gen) if first is not None else gen
             for ev in events:
@@ -1699,7 +1791,7 @@ async def _claude_completions(
                     finish = "tool_calls"
                 elif ev["type"] == "finish":
                     finish = ev["reason"]
-                    claude_usage = ev.get("usage") or {}
+                    observation.snapshot.merge(ev.get("usage"))
             tail = restorer.flush()
             if tail:
                 yield _sse(_chunk_obj(cid, created, model, {"content": tail}))
@@ -1708,23 +1800,21 @@ async def _claude_completions(
             log.info(
                 "POST stream=True provider=claude model=%s finish=%s", model, finish
             )
-            USAGE.record(
-                model,
-                claude_usage.get("in", 0),
-                claude_usage.get("out", 0),
-                int((time.time() - t0) * 1000),
-                ok=True,
-                provider="claude",
-            )
+            observation.finish(True)
         except Exception as exc:
+            observation.finish(False, "upstream_error:" + type(exc).__name__)
             log.exception("Claude 流式失败")
             yield _sse(
                 {"error": {"message": _claude_err(exc), "type": "upstream_error"}}
             )
             yield "data: [DONE]\n\n"
+        finally:
+            observation.finish(False, "cancelled_or_disconnected")
 
-    return StreamingResponse(
+    return _ObservedStreamingResponse(
         event_stream(),
+        observation,
+        gen,
         media_type="text/event-stream",
         headers={"Cache-Control": "no-cache", "X-Accel-Buffering": "no"},
     )
@@ -1786,6 +1876,18 @@ def healthz() -> Dict[str, Any]:
 def _stats_html(data: Dict[str, Any]) -> str:
     today = data.get("today") or {}
     limits = today.get("limits") or {}
+    cache = today.get("cache_observation") or {}
+    ratio = cache.get("token_hit_ratio")
+    hit_label = "—" if ratio is None else "{:.1%}".format(ratio)
+    cache_detail = (
+        (
+            "完整样本 {sampled_requests}；全部记录：命中 {hit}；明确零值 {zero}；"
+            "未报告 {unreported}；未知 {unknown}；无效 {invalid}。"
+            "仅完整的成功单次上游样本参与 token 命中率计算；零值不作原因归属。"
+        ).format(**cache)
+        if cache
+        else "缓存报告完整性未知"
+    )
     rows = "".join(
         "<tr><td>{d}</td><td>{r}</td><td>{t:,}</td><td>{f}</td><td>${c:.4f}</td></tr>".format(
             d=x.get("date", ""),
@@ -1828,10 +1930,12 @@ def _stats_html(data: Dict[str, Any]) -> str:
   <span class="k">缓存命中</span> <span class="v">HIT</span> &nbsp;&nbsp;
   <span class="k">今日估算</span> <span class="v">$COST</span>
   <ul>MODELS</ul>
+  <div class="k">CACHEDETAIL</div>
 </div>
 <table><tr><th>日期</th><th>请求</th><th>tokens</th><th>失败</th><th>估算 $</th></tr>ROWS</table>
 <div class="sub" style="margin-top:14px">NOTE</div>
-""".replace("HIT", "{:.0%}".format(float(today.get("cache_hit_ratio") or 0)))
+""".replace("HIT", hit_label)
+        .replace("CACHEDETAIL", cache_detail)
         .replace("COST", "{:.4f}".format(float(today.get("cost") or 0)))
         .replace("NOTE", note)
         .replace("MODELS", by_model or "<li style='color:#8b93a7'>暂无</li>")
@@ -1881,7 +1985,6 @@ async def chat_completions(req: ChatRequest, request: Request):
     body = req.model_dump()
     model = normalize_model(body.get("model"))
     stream = bool(body.get("stream"))
-    t0 = time.time()
 
     # 用量守卫：软着陆 —— 当前会话放行，下一段会话开始才拦
     try:
@@ -1902,378 +2005,421 @@ async def chat_completions(req: ChatRequest, request: Request):
             "出站内容: %s", json.dumps(body.get("messages"), ensure_ascii=False)[:1000]
         )
 
-    # claude-* 走 AnthropicVertex 分支（Gemini 与 Claude 结构不兼容，必须分开转换）
-    if model.lower().startswith("claude"):
-        return await _claude_completions(body, san, model, stream)
-
-    # AI Studio 本质是 Gemini 官方接口，必须走原生通道：
-    # 它的 OpenAI 兼容层要求回传 functionCall 的 thought_signature，
-    # 而 OpenAI 协议里没这个字段，多轮工具调用必然 400。
-    backend = "vertex"
-    api_model = model
-    if model.lower().startswith("aistudio/"):
-        backend = "aistudio"
-        api_model = model.split("/", 1)[1]
-        log.info("AI Studio 原生通道: %s -> %s", model, api_model)
-
-    # 通用 OpenAI 兼容通道（DeepSeek / GLM / Grok / OpenAI / Ollama / 中转站）
-    routed = compat.resolve(model) if (compat and backend == "vertex") else None
-    if routed:
-        return await _compat_completions(body, san, model, routed, stream)
-
-    # Gemini 3/4 系要求历史 functionCall 必须带 thought_signature；
-    # 缺了就降级成文本，否则模型会跟着降级、把工具调用写成文本
-    require_sig = model.lower().startswith(("gemini-3", "gemini-4"))
-    system, contents = build_contents(body.get("messages") or [], backend, require_sig)
-
-    if not contents:
-        return _err("messages 不能为空", 400, "invalid_request_error")
-
-    gemini_tools, tool_config = convert_tools(body)
-    if body.get("tools") and not gemini_tools:
-        log.warning("客户端传了 tools，但没有可转换的 function 声明（已忽略）")
-
-    cfg: Dict[str, Any] = {}
-    if gemini_tools:
-        cfg["tools"] = gemini_tools
-        if tool_config is not None:
-            cfg["tool_config"] = tool_config
-    if system is not None:
-        cfg["system_instruction"] = system
-    if body.get("temperature") is not None:
-        cfg["temperature"] = float(body["temperature"])
-    if body.get("top_p") is not None:
-        cfg["top_p"] = float(body["top_p"])
-    max_tokens = body.get("max_tokens") or body.get("max_completion_tokens")
-    if max_tokens:
-        cfg["max_output_tokens"] = int(clamp_output_tokens(max_tokens, model))
-    stop = body.get("stop")
-    if isinstance(stop, str):
-        cfg["stop_sequences"] = [stop]
-    elif isinstance(stop, list) and stop:
-        cfg["stop_sequences"] = [str(s) for s in stop]
-    if (body.get("response_format") or {}).get("type") == "json_object":
-        cfg["response_mime_type"] = "application/json"
-
-    # 思考预算：2.5-pro 默认一直思考（首字延迟高），可用 .env 的 THINKING_BUDGET 压低
-    budget = (os.getenv("THINKING_BUDGET") or "").strip()
-    if budget:
-        try:
-            cfg["thinking_config"] = types.ThinkingConfig(
-                thinking_budget=int(budget),
-                include_thoughts=_flag("INCLUDE_THOUGHTS", False),
-            )
-        except ValueError:
-            log.warning("THINKING_BUDGET=%s 不是整数，已忽略", budget)
-
-    config = types.GenerateContentConfig(**cfg) if cfg else None
-    completion_id = "chatcmpl-" + uuid.uuid4().hex[:24]
-    created = int(time.time())
-
-    bridge_enabled = _flag("SERVER_TOOL_BRIDGE", True)
-    try:
-        bridge_rounds = int(os.getenv("BRIDGE_MAX_ROUNDS", "3") or 3)
-    except ValueError:
-        bridge_rounds = 3
+    observation = RequestObservation(
+        USAGE,
+        model,
+        stream,
+        request_summary(body, request.headers.get("user-agent", ""), model),
+    )
 
     try:
-        client = get_aistudio_client() if backend == "aistudio" else get_client()
-    except Exception as exc:
-        return _err(str(exc), 500, "config_error")
+        # claude-* 走 AnthropicVertex 分支（Gemini 与 Claude 结构不兼容，必须分开转换）
+        if model.lower().startswith("claude"):
+            return await _claude_completions(body, san, model, stream, observation)
 
-    # ---------------- 非流式 ----------------
-    if not stream:
-        try:
-            # 必须丢线程池：这是同步阻塞调用，直接在 async 路由里跑会把事件循环
-            # 锁死 —— 一个慢请求就能让 /healthz、其他请求全部无响应
-            resp = await run_in_threadpool(
-                generate_with_bridge,
-                client,
-                api_model,
-                contents,
-                config,
-                bridge_enabled,
-                bridge_rounds,
-                backend,
+        # AI Studio 本质是 Gemini 官方接口，必须走原生通道：
+        # 它的 OpenAI 兼容层要求回传 functionCall 的 thought_signature，
+        # 而 OpenAI 协议里没这个字段，多轮工具调用必然 400。
+        backend = "vertex"
+        api_model = model
+        if model.lower().startswith("aistudio/"):
+            backend = "aistudio"
+            api_model = model.split("/", 1)[1]
+            log.info("AI Studio 原生通道: %s -> %s", model, api_model)
+
+        # 通用 OpenAI 兼容通道（DeepSeek / GLM / Grok / OpenAI / Ollama / 中转站）
+        routed = compat.resolve(model) if (compat and backend == "vertex") else None
+        if routed:
+            return await _compat_completions(
+                body, san, model, routed, stream, observation
             )
-            text = san.restore(resp.text or "") or ""
-            tool_calls = extract_tool_calls(resp, backend)
-            if not tool_calls and body.get("tools") and looks_like_text_toolcall(text):
-                log.warning(
-                    "[降级] %s 把工具调用写成了文本，客户端不会执行：%r",
-                    model,
-                    text[:120],
-                )
-            for tc in tool_calls:
-                tc["function"]["arguments"] = san.restore(tc["function"]["arguments"])
 
-            message: Dict[str, Any] = {"role": "assistant", "content": text or None}
-            if tool_calls:
-                message["tool_calls"] = tool_calls
-                message["content"] = text or None
-
-            payload = {
-                "id": completion_id,
-                "object": "chat.completion",
-                "created": created,
-                "model": model,
-                "choices": [
-                    {
-                        "index": 0,
-                        "message": message,
-                        "finish_reason": (
-                            "tool_calls" if tool_calls else _finish_reason(resp)
-                        ),
-                    }
-                ],
-                "usage": _usage(resp),
-            }
-            log.info(
-                "POST stream=False model=%s chars=%d tool_calls=%d tools_in=%d names=%s",
-                model,
-                len(text),
-                len(tool_calls),
-                len(body.get("tools") or []),
-                [c["function"]["name"] for c in tool_calls],
-            )
-            u = _usage(resp)
-            log.info(
-                "用量 in=%d cache=%d out=%d thoughts=%d",
-                u["prompt_tokens"],
-                u["cached_tokens"],
-                u["completion_tokens"],
-                u["thoughts_token_count"],
-            )
-            USAGE.record(
-                model,
-                u["prompt_tokens"],
-                u["completion_tokens"],
-                int((time.time() - t0) * 1000),
-                ok=True,
-                tools=len(tool_calls),
-                thoughts=u["thoughts_token_count"],
-                cached=u["cached_tokens"],
-            )
-            return JSONResponse(payload)
-        except Exception as exc:
-            log.exception("非流式调用失败")
-            USAGE.record(
-                model, ms=int((time.time() - t0) * 1000), ok=False, error=str(exc)
-            )
-            return _err(_upstream_msg(exc, model), 502, "upstream_error")
-
-    # ---------------- 流式 SSE ----------------
-    def sse(obj: Any) -> str:
-        return "data: " + json.dumps(obj, ensure_ascii=False) + "\n\n"
-
-    def chunk(delta: Dict[str, Any], finish: Optional[str] = None) -> Dict[str, Any]:
-        return {
-            "id": completion_id,
-            "object": "chat.completion.chunk",
-            "created": created,
-            "model": model,
-            "choices": [{"index": 0, "delta": delta, "finish_reason": finish}],
-        }
-
-    # 先建立上游流（含限流重试）：这样 429/400 能在 SSE 开始前以正常 HTTP 错误返回，
-    # 客户端才能显示具体原因，而不是笼统的 reason=unknown
-    try:
-        stream_iter, stream_first = await run_in_threadpool(
-            _open_stream, client, api_model, contents, config
+        # Gemini 3/4 系要求历史 functionCall 必须带 thought_signature；
+        # 缺了就降级成文本，否则模型会跟着降级、把工具调用写成文本
+        require_sig = model.lower().startswith(("gemini-3", "gemini-4"))
+        system, contents = build_contents(
+            body.get("messages") or [], backend, require_sig, observation
         )
-    except Exception as exc:
-        log.exception("流式建流失败")
-        return _err(_upstream_msg(exc, model), 502, "upstream_error")
 
-    def event_stream():
-        last_usage: Dict[str, int] = {}
-        restorer = StreamRestorer(san)
-        pending_calls: List[Dict[str, Any]] = []
-        native_parts: List[types.Part] = []
-        acc_text: List[str] = []  # 只用于判断"模型是否把工具调用写成了文本"
-        try:
-            # 首帧先给 role，兼容严格模式客户端
-            yield sse(chunk({"role": "assistant", "content": ""}))
-            pieces = (
-                itertools.chain([stream_first], stream_iter)
-                if stream_first is not None
-                else stream_iter
-            )
-            for piece in pieces:
-                last_usage = _usage(piece) or last_usage
+        if not contents:
+            observation.finish(False, "invalid_request")
+            return _err("messages 不能为空", 400, "invalid_request_error")
 
-                # 先把本帧里的 functionCall 收集起来（Gemini 一般整块下发）
-                try:
-                    parts = piece.candidates[0].content.parts or []
-                except Exception:
-                    parts = []
-                # 原样保留 part（含 thought_signature），回灌时缺了它 4-argon 会 400
-                native_parts.extend(parts)
-                for part in parts:
-                    fc = getattr(part, "function_call", None)
-                    if not fc or not getattr(fc, "name", None):
-                        continue
-                    args = getattr(fc, "args", None) or {}
-                    if (
-                        pending_calls
-                        and pending_calls[-1]["function"]["name"] == fc.name
-                        and getattr(fc, "will_continue", False)
-                    ):
-                        pending_calls[-1]["_args"].update(args)
-                    else:
-                        pending_calls.append(
-                            {
-                                "id": "call_" + uuid.uuid4().hex[:24],
-                                "type": "function",
-                                "function": {"name": fc.name, "arguments": "{}"},
-                                "_args": dict(args),
-                                "_part": part,
-                            }
-                        )
+        gemini_tools, tool_config = convert_tools(body)
+        if body.get("tools") and not gemini_tools:
+            log.warning("客户端传了 tools，但没有可转换的 function 声明（已忽略）")
 
-                try:
-                    text = piece.text or ""
-                except Exception:
-                    text = ""
-                text = restorer.feed(text) if text else ""
-                if text:
-                    acc_text.append(text)
-                    yield sse(chunk({"content": text}))
+        cfg: Dict[str, Any] = {}
+        if gemini_tools:
+            cfg["tools"] = gemini_tools
+            if tool_config is not None:
+                cfg["tool_config"] = tool_config
+        if system is not None:
+            cfg["system_instruction"] = system
+        if body.get("temperature") is not None:
+            cfg["temperature"] = float(body["temperature"])
+        if body.get("top_p") is not None:
+            cfg["top_p"] = float(body["top_p"])
+        max_tokens = body.get("max_tokens") or body.get("max_completion_tokens")
+        if max_tokens:
+            cfg["max_output_tokens"] = int(clamp_output_tokens(max_tokens, model))
+        stop = body.get("stop")
+        if isinstance(stop, str):
+            cfg["stop_sequences"] = [stop]
+        elif isinstance(stop, list) and stop:
+            cfg["stop_sequences"] = [str(s) for s in stop]
+        if (body.get("response_format") or {}).get("type") == "json_object":
+            cfg["response_mime_type"] = "application/json"
 
-            tail = restorer.flush()
-            if tail:
-                yield sse(chunk({"content": tail}))
-
-            # 模型调用了服务端内置工具：本机代执行后继续，不把调用交给前端
-            if (
-                pending_calls
-                and bridge_enabled
-                and all(server_tool_kind(c["function"]["name"]) for c in pending_calls)
-            ):
-                work = list(contents)
-                call_parts: List[types.Part] = []
-                fn_parts: List[types.Part] = []
-                for c in pending_calls:
-                    fn = c["function"]
-                    try:
-                        args = json.loads(fn.get("arguments") or "{}")
-                    except Exception:
-                        args = {}
-                    call_parts.append(
-                        types.Part(
-                            function_call=types.FunctionCall(name=fn["name"], args=args)
-                        )
-                    )
-                    kind = server_tool_kind(fn["name"]) or "search"
-                    result = run_server_tool(client, api_model, kind, args)
-                    log.info(
-                        "服务端代执行(流式) %s -> %d 字符", fn["name"], len(result)
-                    )
-                    fn_parts.append(
-                        types.Part(
-                            function_response=types.FunctionResponse(
-                                name=fn["name"], response={"result": result}
-                            )
-                        )
-                    )
-                # 优先用原始 part（带 thought_signature），拿不到才退回重建
-                work.append(
-                    types.Content(role="model", parts=native_parts or call_parts)
+        # 思考预算：2.5-pro 默认一直思考（首字延迟高），可用 .env 的 THINKING_BUDGET 压低
+        budget = (os.getenv("THINKING_BUDGET") or "").strip()
+        if budget:
+            try:
+                cfg["thinking_config"] = types.ThinkingConfig(
+                    thinking_budget=int(budget),
+                    include_thoughts=_flag("INCLUDE_THOUGHTS", False),
                 )
-                work.append(types.Content(role="user", parts=fn_parts))
+            except ValueError:
+                log.warning("THINKING_BUDGET=%s 不是整数，已忽略", budget)
 
-                resp2 = generate_with_bridge(
+        config = types.GenerateContentConfig(**cfg) if cfg else None
+        completion_id = "chatcmpl-" + uuid.uuid4().hex[:24]
+        created = int(time.time())
+
+        bridge_enabled = _flag("SERVER_TOOL_BRIDGE", True)
+        try:
+            bridge_rounds = int(os.getenv("BRIDGE_MAX_ROUNDS", "3") or 3)
+        except ValueError:
+            bridge_rounds = 3
+
+        try:
+            client = get_aistudio_client() if backend == "aistudio" else get_client()
+        except Exception as exc:
+            observation.finish(False, "config_error:" + type(exc).__name__)
+            return _err(str(exc), 500, "config_error")
+
+        # ---------------- 非流式 ----------------
+        if not stream:
+            try:
+                # 必须丢线程池：这是同步阻塞调用，直接在 async 路由里跑会把事件循环
+                # 锁死 —— 一个慢请求就能让 /healthz、其他请求全部无响应
+                resp = await run_in_threadpool(
+                    generate_with_bridge,
                     client,
                     api_model,
-                    work,
+                    contents,
                     config,
                     bridge_enabled,
                     bridge_rounds,
                     backend,
+                    observation,
                 )
-                text2 = san.restore(resp2.text or "") or ""
-                if text2:
-                    acc_text.append(text2)
-                    yield sse(chunk({"content": text2}))
-                pending_calls = extract_tool_calls(resp2, backend)
+                observation.snapshot.merge(getattr(resp, "usage_metadata", None))
+                text = san.restore(resp.text or "") or ""
+                tool_calls = extract_tool_calls(resp, backend, observation)
+                if (
+                    not tool_calls
+                    and body.get("tools")
+                    and looks_like_text_toolcall(text)
+                ):
+                    log.warning(
+                        "[降级] %s 把工具调用写成了文本，客户端不会执行：%r",
+                        model,
+                        text[:120],
+                    )
+                for tc in tool_calls:
+                    tc["function"]["arguments"] = san.restore(
+                        tc["function"]["arguments"]
+                    )
 
-            if (
-                not pending_calls
-                and body.get("tools")
-                and looks_like_text_toolcall("".join(acc_text))
-            ):
-                log.warning(
-                    "[降级] %s 把工具调用写成了文本，客户端不会执行：%r",
+                message: Dict[str, Any] = {"role": "assistant", "content": text or None}
+                if tool_calls:
+                    message["tool_calls"] = tool_calls
+                    message["content"] = text or None
+
+                payload = {
+                    "id": completion_id,
+                    "object": "chat.completion",
+                    "created": created,
+                    "model": model,
+                    "choices": [
+                        {
+                            "index": 0,
+                            "message": message,
+                            "finish_reason": (
+                                "tool_calls" if tool_calls else _finish_reason(resp)
+                            ),
+                        }
+                    ],
+                    "usage": _usage(resp),
+                }
+                if observation.scope != "single_upstream":
+                    payload["proxy_usage"] = {
+                        "complete": False,
+                        "scope": observation.scope,
+                    }
+                log.info(
+                    "POST stream=False model=%s chars=%d tool_calls=%d tools_in=%d names=%s",
                     model,
-                    "".join(acc_text)[:120],
+                    len(text),
+                    len(tool_calls),
+                    len(body.get("tools") or []),
+                    [c["function"]["name"] for c in tool_calls],
                 )
+                observation.snapshot.merge(getattr(resp, "usage_metadata", None))
+                u = observation.snapshot.openai()
+                log.info(
+                    "用量 in=%d cache=%d out=%d thoughts=%d",
+                    u["prompt_tokens"],
+                    u["cached_tokens"],
+                    u["completion_tokens"],
+                    u["thoughts_token_count"],
+                )
+                observation.tools = len(tool_calls)
+                observation.finish(True)
+                return JSONResponse(payload)
+            except Exception as exc:
+                log.exception("非流式调用失败")
+                observation.finish(False, "upstream_error:" + type(exc).__name__)
+                return _err(_upstream_msg(exc, model), 502, "upstream_error")
 
-            if pending_calls:
-                deltas = []
-                for i, tc in enumerate(pending_calls):
-                    _remember_part(tc["id"], tc.pop("_part", None), backend)
-                    raw_args = tc.pop("_args", None)
-                    if raw_args is not None:
-                        tc["function"]["arguments"] = san.restore(
-                            json.dumps(raw_args, ensure_ascii=False)
-                        )
-                    else:
-                        tc["function"]["arguments"] = san.restore(
-                            tc["function"]["arguments"]
-                        )
-                    tc["index"] = i
-                    deltas.append(tc)
-                yield sse(chunk({"tool_calls": deltas}))
-                finish = "tool_calls"
-            else:
-                finish = "stop"
+        # ---------------- 流式 SSE ----------------
+        def sse(obj: Any) -> str:
+            return "data: " + json.dumps(obj, ensure_ascii=False) + "\n\n"
 
-            final = chunk({}, finish)
-            if (body.get("stream_options") or {}).get("include_usage") and last_usage:
-                final["usage"] = last_usage
-            yield sse(final)
-            yield "data: [DONE]\n\n"
-            log.info(
-                "POST stream=True model=%s tool_calls=%d tools_in=%d names=%s",
-                model,
-                len(pending_calls),
-                len(body.get("tools") or []),
-                [c["function"]["name"] for c in pending_calls],
-            )
-            USAGE.record(
-                model,
-                last_usage.get("prompt_tokens", 0),
-                last_usage.get("completion_tokens", 0),
-                int((time.time() - t0) * 1000),
-                ok=True,
-                tools=len(pending_calls),
-                thoughts=last_usage.get("thoughts_token_count", 0),
-                cached=last_usage.get("cached_tokens", 0),
+        def chunk(
+            delta: Dict[str, Any], finish: Optional[str] = None
+        ) -> Dict[str, Any]:
+            return {
+                "id": completion_id,
+                "object": "chat.completion.chunk",
+                "created": created,
+                "model": model,
+                "choices": [{"index": 0, "delta": delta, "finish_reason": finish}],
+            }
+
+        # 先建立上游流（含限流重试）：这样 429/400 能在 SSE 开始前以正常 HTTP 错误返回，
+        # 客户端才能显示具体原因，而不是笼统的 reason=unknown
+        try:
+            stream_iter, stream_first = await run_in_threadpool(
+                _open_stream, client, api_model, contents, config, observation
             )
         except Exception as exc:
-            log.exception("流式调用失败")
-            USAGE.record(
-                model, ms=int((time.time() - t0) * 1000), ok=False, error=str(exc)
-            )
-            yield sse(
-                {
-                    "error": {
-                        "message": _upstream_msg(exc, model),
-                        "type": "upstream_error",
-                    }
-                }
-            )
-            yield "data: [DONE]\n\n"
+            log.exception("流式建流失败")
+            observation.finish(False, "upstream_error:" + type(exc).__name__)
+            return _err(_upstream_msg(exc, model), 502, "upstream_error")
 
-    return StreamingResponse(
-        event_stream(),
-        media_type="text/event-stream",
-        headers={
-            "Cache-Control": "no-cache",
-            "X-Accel-Buffering": "no",
-            "Connection": "keep-alive",
-        },
-    )
+        observation.snapshot.merge(getattr(stream_first, "usage_metadata", None))
+
+        def event_stream():
+            restorer = StreamRestorer(san)
+            pending_calls: List[Dict[str, Any]] = []
+            native_parts: List[types.Part] = []
+            acc_text: List[str] = []  # 只用于判断"模型是否把工具调用写成了文本"
+            try:
+                # 首帧先给 role，兼容严格模式客户端
+                yield sse(chunk({"role": "assistant", "content": ""}))
+                pieces = (
+                    itertools.chain([stream_first], stream_iter)
+                    if stream_first is not None
+                    else stream_iter
+                )
+                for piece in pieces:
+                    observation.snapshot.merge(getattr(piece, "usage_metadata", None))
+
+                    # 先把本帧里的 functionCall 收集起来（Gemini 一般整块下发）
+                    try:
+                        parts = piece.candidates[0].content.parts or []
+                    except Exception:
+                        parts = []
+                    # 原样保留 part（含 thought_signature），回灌时缺了它 4-argon 会 400
+                    native_parts.extend(parts)
+                    for part in parts:
+                        fc = getattr(part, "function_call", None)
+                        if not fc or not getattr(fc, "name", None):
+                            continue
+                        args = getattr(fc, "args", None) or {}
+                        if (
+                            pending_calls
+                            and pending_calls[-1]["function"]["name"] == fc.name
+                            and getattr(fc, "will_continue", False)
+                        ):
+                            pending_calls[-1]["_args"].update(args)
+                        else:
+                            pending_calls.append(
+                                {
+                                    "id": "call_" + uuid.uuid4().hex[:24],
+                                    "type": "function",
+                                    "function": {"name": fc.name, "arguments": "{}"},
+                                    "_args": dict(args),
+                                    "_part": part,
+                                }
+                            )
+
+                    try:
+                        text = piece.text or ""
+                    except Exception:
+                        text = ""
+                    text = restorer.feed(text) if text else ""
+                    if text:
+                        acc_text.append(text)
+                        yield sse(chunk({"content": text}))
+
+                tail = restorer.flush()
+                if tail:
+                    yield sse(chunk({"content": tail}))
+
+                # 模型调用了服务端内置工具：本机代执行后继续，不把调用交给前端
+                if (
+                    pending_calls
+                    and bridge_enabled
+                    and all(
+                        server_tool_kind(c["function"]["name"]) for c in pending_calls
+                    )
+                ):
+                    work = list(contents)
+                    call_parts: List[types.Part] = []
+                    fn_parts: List[types.Part] = []
+                    for c in pending_calls:
+                        fn = c["function"]
+                        try:
+                            args = json.loads(fn.get("arguments") or "{}")
+                        except Exception:
+                            args = {}
+                        call_parts.append(
+                            types.Part(
+                                function_call=types.FunctionCall(
+                                    name=fn["name"], args=args
+                                )
+                            )
+                        )
+                        kind = server_tool_kind(fn["name"]) or "search"
+                        result = run_server_tool(client, api_model, kind, args)
+                        log.info(
+                            "服务端代执行(流式) %s -> %d 字符", fn["name"], len(result)
+                        )
+                        fn_parts.append(
+                            types.Part(
+                                function_response=types.FunctionResponse(
+                                    name=fn["name"], response={"result": result}
+                                )
+                            )
+                        )
+                    # 优先用原始 part（带 thought_signature），拿不到才退回重建
+                    work.append(
+                        types.Content(role="model", parts=native_parts or call_parts)
+                    )
+                    work.append(types.Content(role="user", parts=fn_parts))
+
+                    observation.scope = "bridge_initial_only"
+                    resp2 = generate_with_bridge(
+                        client,
+                        api_model,
+                        work,
+                        config,
+                        bridge_enabled,
+                        bridge_rounds,
+                        backend,
+                    )
+                    text2 = san.restore(resp2.text or "") or ""
+                    if text2:
+                        acc_text.append(text2)
+                        yield sse(chunk({"content": text2}))
+                    pending_calls = extract_tool_calls(resp2, backend, observation)
+
+                if (
+                    not pending_calls
+                    and body.get("tools")
+                    and looks_like_text_toolcall("".join(acc_text))
+                ):
+                    log.warning(
+                        "[降级] %s 把工具调用写成了文本，客户端不会执行：%r",
+                        model,
+                        "".join(acc_text)[:120],
+                    )
+
+                if pending_calls:
+                    deltas = []
+                    for i, tc in enumerate(pending_calls):
+                        _remember_part(
+                            tc["id"], tc.pop("_part", None), backend, observation
+                        )
+                        raw_args = tc.pop("_args", None)
+                        if raw_args is not None:
+                            tc["function"]["arguments"] = san.restore(
+                                json.dumps(raw_args, ensure_ascii=False)
+                            )
+                        else:
+                            tc["function"]["arguments"] = san.restore(
+                                tc["function"]["arguments"]
+                            )
+                        tc["index"] = i
+                        deltas.append(tc)
+                    yield sse(chunk({"tool_calls": deltas}))
+                    finish = "tool_calls"
+                else:
+                    finish = "stop"
+
+                final = chunk({}, finish)
+                if (body.get("stream_options") or {}).get(
+                    "include_usage"
+                ) and observation.snapshot.usage_present:
+                    final["usage"] = observation.snapshot.openai()
+                if observation.scope != "single_upstream":
+                    final["proxy_usage"] = {
+                        "complete": False,
+                        "scope": observation.scope,
+                    }
+                yield sse(final)
+                yield "data: [DONE]\n\n"
+                log.info(
+                    "POST stream=True model=%s tool_calls=%d tools_in=%d names=%s",
+                    model,
+                    len(pending_calls),
+                    len(body.get("tools") or []),
+                    [c["function"]["name"] for c in pending_calls],
+                )
+                observation.tools = len(pending_calls)
+                observation.finish(True)
+            except Exception as exc:
+                log.exception("流式调用失败")
+                observation.finish(False, "upstream_error:" + type(exc).__name__)
+                yield sse(
+                    {
+                        "error": {
+                            "message": _upstream_msg(exc, model),
+                            "type": "upstream_error",
+                        }
+                    }
+                )
+                yield "data: [DONE]\n\n"
+            finally:
+                observation.finish(False, "cancelled_or_disconnected")
+
+        return _ObservedStreamingResponse(
+            event_stream(),
+            observation,
+            stream_iter,
+            media_type="text/event-stream",
+            headers={
+                "Cache-Control": "no-cache",
+                "X-Accel-Buffering": "no",
+                "Connection": "keep-alive",
+            },
+        )
+
+    except BaseException as exc:
+        # Covers cancellation while awaiting non-stream responses or opening
+        # streams, before the response object can own finalization.
+        observation.finish(
+            False,
+            (
+                "cancelled_or_aborted"
+                if not isinstance(exc, Exception)
+                else "request_error:" + type(exc).__name__
+            ),
+        )
+        raise
 
 
 if __name__ == "__main__":

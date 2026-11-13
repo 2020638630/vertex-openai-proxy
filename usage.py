@@ -21,6 +21,8 @@ from collections import Counter, deque
 from datetime import date, datetime, timedelta
 from typing import Any, Dict, List, Optional
 
+from cache_metrics import CacheMetrics
+
 log = logging.getLogger("usage")
 
 DEFAULT_DIR = os.getenv("USAGE_DIR") or os.path.join(
@@ -291,6 +293,7 @@ class Usage:
         error: str = "",
         thoughts: int = 0,
         cached: int = 0,
+        observation: Optional[Dict[str, Any]] = None,
     ) -> None:
         rec = {
             "ts": datetime.now().strftime("%H:%M:%S"),
@@ -306,6 +309,8 @@ class Usage:
         }
         if error:
             rec["err"] = error[:160]
+        if observation is not None:
+            rec["observation"] = observation
         with self._lock:
             self._ensure_day()
             self._apply(rec)
@@ -451,8 +456,10 @@ class Usage:
         }
         missing: set = set()
         total = {"requests": 0, "tokens": 0, "fail": 0, "cost": 0.0, "cached": 0}
+        cache_total = CacheMetrics()
 
         for i in range(max(1, days)):
+            cache_day = CacheMetrics()
             d = today - timedelta(days=i)
             path = self._path(d.isoformat())
             row: Dict[str, Any] = {
@@ -473,6 +480,7 @@ class Usage:
                             if not line:
                                 continue
                             rec = json.loads(line)
+                            cache_day.add(rec)
                             tin = int(rec.get("in") or 0)
                             tout = int(rec.get("out") or 0)
                             row["requests"] += 1
@@ -501,6 +509,8 @@ class Usage:
                     pass
 
             row["cost"] = round(row["cost"], 4)
+            row["cache_observation"] = cache_day.as_dict()
+            cache_total.merge(cache_day)
             if i == 0:
                 snap = self.snapshot()
                 snap["cost"] = row["cost"]
@@ -508,6 +518,7 @@ class Usage:
                 tin = int(snap.get("tokens_in") or 0)
                 snap["cache_hit_ratio"] = round(row["cached"] / tin, 4) if tin else 0.0
                 snap["alive"] = row["alive"]
+                snap["cache_observation"] = row["cache_observation"]
                 out["today"] = snap
             for k in ("requests", "tokens", "fail", "cached"):
                 total[k] += row[k]
@@ -516,5 +527,6 @@ class Usage:
 
         total["cost"] = round(total["cost"], 4)
         out["total"] = total
+        total["cache_observation"] = cache_total.as_dict()
         out["missing_prices"] = sorted(missing)
         return out

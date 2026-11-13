@@ -183,19 +183,13 @@ def build_payload(body: Dict[str, Any], upstream_model: str) -> Dict[str, Any]:
 
 def map_usage(usage: Any) -> Dict[str, int]:
     """各家 usage 字段归一：OpenAI / DeepSeek / Anthropic 风格都认。"""
-    if not isinstance(usage, dict):
-        return {"in": 0, "out": 0, "cached": 0}
-    tin = usage.get("prompt_tokens") or usage.get("input_tokens") or 0
-    tout = usage.get("completion_tokens") or usage.get("output_tokens") or 0
-    cached = 0
-    details = usage.get("prompt_tokens_details")
-    if isinstance(details, dict):
-        cached = details.get("cached_tokens") or 0
-    if not cached:  # DeepSeek 风格
-        cached = usage.get("prompt_cache_hit_tokens") or 0
-    if not cached:  # Anthropic 风格
-        cached = usage.get("cache_read_input_tokens") or 0
-    return {"in": int(tin), "out": int(tout), "cached": int(cached)}
+    from usage_observation import UsageSnapshot
+
+    snapshot = UsageSnapshot("compat")
+    if isinstance(usage, dict):
+        snapshot.merge(usage)
+    value = snapshot.values
+    return {key: value[key] for key in ("in", "out", "cached")}
 
 
 def _url(cfg: Dict[str, Any]) -> str:

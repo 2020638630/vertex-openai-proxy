@@ -286,7 +286,7 @@ curl http://127.0.0.1:4000/v1/models  # 会列出 ollama/qwen2.5:7b 等
 {"ts":"22:04:46","model":"gemini-3.8-flash","provider":"gemini","in":7,"out":2,"ms":4196,"ok":true,"tools":0}
 ```
 
-- 记账在**响应完成后**写入，重启会从当天文件重建计数，不会清零
+- 通过限额守卫的客户端请求结束时记一行（正常、上游失败、断流或取消）；被限额守卫/Pydantic提前拒绝的请求不记入账本。重启会从当天文件重建计数，不会清零
 - 启动时读回当天账本，所以重启不影响当日累计
 
 ### 限额与「软着陆」
@@ -350,18 +350,49 @@ Agent 真实负载因前缀更稳定，命中率通常更高。
 - 没配价格的模型不会编造金额，会列在 `/stats` 的 `missing_prices` 里
 - 价格同时用于成本展示与 `DAILY_COST_LIMIT` 拦截；未配价格的模型无法提供有效的成本限额保护
 
-### 计数口径（与客户端统计不一致是正常的）
+### 计数口径与完整性边界
 
-客户端（ZCode 等）统计的是"它发出和收到的内容"，我们统计的是"**真正打到 Google 的请求**"。三处会放大：
+账本的 `requests` 是已记录的**客户端请求数**，不是实际发往上游的 HTTP 调用次数。
+一个客户端请求中的 429 重试、服务端搜索和桥接生成不会逐笔单独记账，账本和估算花费
+因此不能当作供应商账单核对值。旧版文档中“429 计 2～4 次、搜索桥接计 3 次”的描述不符合实现。
 
-| 场景 | 客户端计 | 我们的账本 |
-| --- | --- | --- |
-| 429 自动重试 | 1 次 | 2~4 次上游调用 |
-| 服务端搜索桥接 | 1 次 | 3 次（决策 + 搜索 + 作答） |
-| 调用失败但已消耗输入 | 1 次失败 | 仍计入输入 token |
+Gemini 与 OpenAI 兼容流按**同一次上游调用内的累计快照**合并原始字段：没有 usage 的帧
+不覆盖，缺字段保留前值，明确的 `0` 会覆盖；既不逐帧求和，也不取历史最大值。
+Gemini 合并后再计算包含思考的输出（`candidates + thoughts`，并用已知的 `total - prompt`
+补足）。OpenAI 的 `completion_tokens` 本身包含推理 token，不再重复加思考。
+失败/取消时仍保留已经观察到的输入、输出与缓存，未知用量不会推算或回填。
 
-另外 `completion` 已**包含思考 token**（Gemini 的 `candidates_token_count` 不含思考，但计费含），
-`total = prompt + completion` 与出账口径一致。
+新账本行的可选 `observation` 使用 `schema_version=1` 与进程 `epoch` 分界，提供 `request_id`、`stream`、`usage_present`、`cache_reported`、
+`usage_fields`、`usage_invalid`、`usage_complete` 与 `usage_scope`：
+
+- `usage_present=false` 表示没有拿到上游 usage；`cache_reported=false` 表示缓存未报告，**不能解释为未命中**。
+  原有数值列为了旧工具兼容仍可能是 `0`，须结合这些标记判断；明确缓存 `0` 才是上游报告的零值。
+- `usage_complete` 只说明本次成功响应是否具有单次调用所需的已知输入/输出字段，且没有已知的调用覆盖缺口；
+  它不保证缓存字段存在、价格完整或供应商最终计费一致。失败、无效字段、重试、桥接、Claude 适配器边界均标为 `false`。
+- `single_upstream`：单次调用；`retried_final_only`：发生过重试，只观察最终可取得的调用。
+- `bridge_last_observed_only`：非流式桥接仅保留最后一次**已观察到响应**的生成调用，后续调用失败时保留该已知快照。
+  `bridge_initial_only`：流式桥接仅保留初始流的快照；后续生成、搜索/执行工具用量未计入。不同调用的缓存与 token 不合并。
+  桥接响应额外返回 `proxy_usage` 的 `complete=false` 与相同 `scope`，不能把响应 usage 当成整条链路的完整用量。
+- `claude_adapter_terminal_only`：保留现有 Claude 适配器的输入/输出口径；只在终态得到用量，
+  中断前适配器未提供的 token 无法保留。Claude 原生缓存读取/创建 token 不纳入本轮计费映射，`cache_reported=false`。
+
+新增字段不影响旧账本加载。历史记录缺少这些字段时应视为“报告情况未知”，不会给旧数据补造完整性或缓存命中结论。
+
+`/stats` 的 `today`、各个 `daily` 行及 `total` 新增 `cache_observation`：
+
+- `hit` / `zero`：上游明确报告的缓存正值 / 零值请求数；`unreported`：明确未报告；
+  `unknown`：旧账本或缺少报告标记；`invalid`：已知无效用量或不合理缓存值。
+  这些计数只描述已观察到的字段，不把零值归因为 TTL、门槛或前缀变化。
+- `sampled_requests`、`sampled_input_tokens`、`sampled_cached_tokens` 与 `token_hit_ratio`：
+  只统计成功、`single_upstream`、完整且明确报告输入与缓存的请求；输入为零、失败、重试、桥接、
+  未报告和旧数据不进入分母。没有合格样本时比例为 `null`，面板显示 `—`；这是样本比例，不是全部请求的估计值。
+- `signature_cache`：`observed_requests` 是具备签名观测的请求数，`lookups` / `hits` / `misses`
+  是历史工具调用原始 part 的查找次数；`degraded_calls` 是缺失后被改写为文本的历史调用数，
+  `evictions` 是本请求保存原始 part 时触发的逐出数。重复回放同一条缺失历史会逐请求计数，
+  不代表独立事故数；这些事件也不能单独证明缓存未命中的原因。仅记录数量，不记录签名或工具参数。
+
+原有 `cache_hit_ratio`、缓存 token、费用及限额口径保留以兼容旧客户端；它们可能包含报告情况未知的旧数据，
+不能替代上述完整样本统计。控制台缓存卡片优先展示新口径及样本覆盖情况。
 
 ### 查看用量
 
@@ -458,6 +489,23 @@ LOG_BACKUPS=5     保留份数
 
 日志同时打到控制台；启动时会打印实际文件路径。`logs/` 已在 `.gitignore` 中。
 
+`USAGE_DIAGNOSTICS=1` 默认启用本轮真实使用观察；设 `0` 可关闭请求形状诊断。
+`request_shape` 与 `request_usage` 使用同一个服务端生成的请求 ID，记录在上述轮转日志中，
+沿用 `LOG_TO_FILE`、`LOG_MAX_MB` 和 `LOG_BACKUPS` 的磁盘限制，不另建无上限诊断文件。
+账本只增加小型完整性标记，不写入完整历史的指纹数组。
+
+诊断基于脱敏后的入站消息，不改变上游请求：记录 stream、固定白名单客户端类别、消息角色数与 JSON 字符长度、
+系统/developer 与工具定义的 HMAC、工具数量、推定会话关联 HMAC，以及与上一条同会话请求的公共消息前缀长度/首处分歧索引。
+客户端类别只由 UA 的已知标记归类（含 DeepSeekHarness），无法辨认时标为 `other` 或通用 SDK，
+不保存原始 UA、用户自定义会话头、Authorization、消息正文或工具参数。
+
+HMAC 使用每进程随机密钥（不保存），同进程稳定，重启后不可比较；日志 `epoch` 标识这个边界。
+会话关联按规范化模型名（含 backend/provider 前缀）与脱敏后的首条 user 消息推定，相同模型的同文任务/并行会话可能碰到一起，裁剪/改写首条 user 会断开关联，
+不能当作客户端真实会话 ID。进程内最多保留 128 个会话，每会话最多比较前 512 条消息，淘汰后首次观察不做前缀结论；
+超出上限会显式标记 `prefix_truncated`。并发同会话比较的是摘要观察顺序，不是完成顺序。
+这些摘要用于之后区分“请求前缀变化”和“上游缺字段”，当前不据此推断缓存差的原因。
+
+
 字段格式：`时间 级别 模块 内容`，其中模块区分 `vertex-proxy`（业务）、`uvicorn.access`（访问）、`httpx`（上游请求）。
 
 ## 测试
@@ -504,7 +552,11 @@ LOG_BACKUPS=5     保留份数
 
 - 图片支持 `data:` base64 / 本地路径 / `file://` / `http(s)`（远程只做透传，未实测）；**视频与 PDF 未支持**
 - `response_format` 只支持 `json_object`，不支持严格 `json_schema`
-- 工具签名缓存保存在 `data/sig-cache.jsonl`，重启会恢复最近 2000 条；缓存缺失时有文本降级处理，必要时新建对话
+- 工具签名缓存保存在 `data/sig-cache.jsonl`，默认容量 2000，可通过 `SIG_CACHE_MAX` 调整；
+  内存读取会刷新 LRU，读写与压缩由同一把锁串行保护。重启恢复最近持久化的记录，
+  追加日志包含实际逐出记录，启动流式重放，压缩时按当前内存 LRU 顺序保存；
+  两次压缩之间的纯读取顺序不会逐次落盘，但已持久化的逐出成员不会因旧的追加顺序而恢复。
+  缓存缺失时有文本降级处理，可先查看 `/stats` 的签名缺失、降级与逐出计数，必要时新建对话
 - 单用户设计，没有并发/多租户隔离
 
 ## 安全

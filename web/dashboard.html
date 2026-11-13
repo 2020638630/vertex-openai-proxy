@@ -596,6 +596,7 @@
       </div>
       <div class="kpi-value" id="kpi-cache">—</div>
       <div class="kpi-sub" id="kpi-cache-sub">等待数据</div>
+      <div class="kpi-sub" id="kpi-cache-detail"></div>
     </div>
   </div>
 
@@ -813,7 +814,12 @@
     const record = value => value !== null && typeof value === 'object' && !Array.isArray(value);
     const number = value => typeof value === 'number' && Number.isFinite(value) && value >= 0;
     const numericFields = ['requests', 'tokens', 'tokens_total', 'tokens_in', 'tokens_out', 'tokens_cached', 'tokens_uncached', 'cached', 'fail', 'cost', 'cache_hit_ratio'];
-    const validRow = row => record(row) && numericFields.every(key => row[key] === undefined || number(row[key]));
+    const validCache = value => record(value) &&
+      ['hit', 'zero', 'unreported', 'unknown', 'invalid', 'sampled_requests', 'sampled_input_tokens', 'sampled_cached_tokens'].every(key => Number.isSafeInteger(value[key]) && value[key] >= 0) &&
+      (value.token_hit_ratio === null || (number(value.token_hit_ratio) && value.token_hit_ratio <= 1)) &&
+      record(value.signature_cache) && ['observed_requests', 'lookups', 'hits', 'misses', 'degraded_calls', 'evictions'].every(key => Number.isSafeInteger(value.signature_cache[key]) && value.signature_cache[key] >= 0);
+    const validRow = row => record(row) && numericFields.every(key => row[key] === undefined || number(row[key])) &&
+      (row.cache_observation === undefined || validCache(row.cache_observation));
     const strings = (row, keys) => keys.every(key => row[key] === undefined || typeof row[key] === 'string');
     if (!record(data) || !validRow(data.today) || !validRow(data.total) || !Array.isArray(data.daily) ||
         !data.daily.every(row => validRow(row) && strings(row, ['date'])) ||
@@ -862,10 +868,23 @@
     document.getElementById('kpi-reqs-sub').textContent = '失败: ' + fails + ' 次 · 成功率: ' + (successRatio === null ? '—（今日暂无调用）' : successRatio + '%');
 
     // 4. KPI：缓存命中率
-    const hitRatio = typeof today.cache_hit_ratio === 'number' ? (today.cache_hit_ratio * 100).toFixed(1) : '0.0';
-    const cachedTokens = today.tokens_cached || today.cached || 0;
-    document.getElementById('kpi-cache').textContent = hitRatio + '%';
-    document.getElementById('kpi-cache-sub').textContent = '已省: ' + fmtCompact(cachedTokens) + ' tokens';
+    const cache = today.cache_observation;
+    if (cache) {
+      document.getElementById('kpi-cache').textContent = cache.token_hit_ratio === null ? '—' : (cache.token_hit_ratio * 100).toFixed(1) + '%';
+      document.getElementById('kpi-cache-sub').textContent = '完整样本: ' + cache.sampled_requests + ' 次 · 全部记录：命中 ' + cache.hit + ' / 零值 ' + cache.zero;
+      document.getElementById('kpi-cache-detail').textContent = '未报告 ' + cache.unreported + ' · 未知 ' + cache.unknown + ' · 无效 ' + cache.invalid;
+      document.getElementById('kpi-cache').title = '仅按成功、单次上游且完整报告输入与缓存的样本计算 token 命中率；零值不代表已确定未命中原因。';
+      const sig = cache.signature_cache;
+      document.getElementById('kpi-cache-detail').title = '签名缓存观测 ' + sig.observed_requests + ' 次请求 · 缺失 ' + sig.misses + ' · 历史降级 ' + sig.degraded_calls + ' · 逐出 ' + sig.evictions;
+    } else {
+      const hitRatio = typeof today.cache_hit_ratio === 'number' ? (today.cache_hit_ratio * 100).toFixed(1) : null;
+      const cachedTokens = today.tokens_cached || today.cached || 0;
+      document.getElementById('kpi-cache').textContent = hitRatio === null ? '—' : hitRatio + '%';
+      document.getElementById('kpi-cache-sub').textContent = '缓存读取: ' + fmtCompact(cachedTokens) + ' tokens';
+      document.getElementById('kpi-cache-detail').textContent = '旧版统计，报告完整性未知';
+      document.getElementById('kpi-cache').title = '';
+      document.getElementById('kpi-cache-detail').title = '';
+    }
 
     // 5. 限额水位
     document.getElementById('limit-rpm-tag').textContent = '限流: ' + (limits.rpm > 0 ? limits.rpm + ' RPM' : '未启用') + ' · 硬限额: ' + (limits.hard_multiplier > 0 ? limits.hard_multiplier + 'x' : '未启用');
