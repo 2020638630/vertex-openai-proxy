@@ -15,6 +15,7 @@ from collections import OrderedDict
 from typing import Any
 
 from cache_metrics import SIGNATURE_EVENTS
+from session_admission import SessionIdentity
 
 log = logging.getLogger("usage-observe")
 _KEY = secrets.token_bytes(32)  # Never persisted: fingerprints cannot cross restarts.
@@ -41,7 +42,12 @@ def _enabled() -> bool:
     )
 
 
-def request_summary(body: dict, user_agent: str, model_scope: str = "") -> dict:
+def request_summary(
+    body: dict,
+    user_agent: str,
+    model_scope: str = "",
+    identity: SessionIdentity | None = None,
+) -> dict:
     """Only fixed labels, lengths, and keyed digests leave this function.
 
     Keep a bounded previous prefix per inferred conversation in RAM. No text,
@@ -52,7 +58,11 @@ def request_summary(body: dict, user_agent: str, model_scope: str = "") -> dict:
     messages = body.get("messages") or []
     first_user = next((m for m in messages if m.get("role") == "user"), None)
     model_scope = model_scope or body.get("model") or ""
-    session = _digest(["session", model_scope, first_user])
+    session = _digest(
+        ["session", model_scope, identity.key or uuid.uuid4().hex]
+        if identity is not None
+        else ["session", model_scope, first_user]
+    )
     fingerprints = [_digest(m) for m in messages[:MAX_MESSAGES]]
     with _LOCK:
         previous = _SESSIONS.pop(session, None)
@@ -101,6 +111,7 @@ def request_summary(body: dict, user_agent: str, model_scope: str = "") -> dict:
     return {
         "epoch": PROCESS_EPOCH,
         "session_fp": session,
+        "session_source": identity.source if identity is not None else "inferred",
         "model_fp": _digest(model_scope),
         "client": client,
         "system_fp": _digest([m for m in messages if m.get("role") == "system"]),
@@ -308,7 +319,15 @@ class UsageSnapshot:
 class RequestObservation:
     """One ledger record per accepted client request, even on disconnect."""
 
-    def __init__(self, ledger: Any, model: str, stream: bool, summary: dict):
+    def __init__(
+        self,
+        ledger: Any,
+        model: str,
+        stream: bool,
+        summary: dict,
+        session_source: str | None = None,
+        session_key: str | None = None,
+    ):
         self.ledger, self.model, self.stream = ledger, model, stream
         self.request_id = uuid.uuid4().hex
         self.started = time.monotonic()
@@ -318,12 +337,23 @@ class RequestObservation:
         self.done = False
         self.tools = 0
         self.summary = summary
+        self.session_source = session_source or summary.get("session_source")
+        self.session_ref = (
+            "s1." + PROCESS_EPOCH + "." + _digest(["stats-session", session_key])
+            if session_key
+            else None
+        )
         self.signature_cache: dict[str, int] = {}
+        self.start_summary(summary)
+
+    def start_summary(self, summary: dict) -> None:
+        """Attach diagnostics once request preparation and admission succeed."""
+        self.summary = summary
         if summary:
             log.info(
                 "request_shape %s",
                 json.dumps(
-                    {"request_id": self.request_id, "stream": stream, **summary},
+                    {"request_id": self.request_id, "stream": self.stream, **summary},
                     ensure_ascii=False,
                 ),
             )
@@ -356,6 +386,10 @@ class RequestObservation:
             and ok,
             "usage_scope": self.scope,
         }
+        if self.session_source:
+            metadata["session_source"] = self.session_source
+        if self.session_ref:
+            metadata["session_ref"] = self.session_ref
         if self.signature_cache:
             metadata["signature_cache"] = dict(self.signature_cache)
         self.ledger.record(

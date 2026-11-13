@@ -14,8 +14,8 @@ vertex_openai_proxy.py
 from __future__ import annotations
 
 import base64
-import hashlib
 import itertools
+from html import escape as html_escape
 import json
 import logging
 import logging.handlers
@@ -46,6 +46,7 @@ from google.genai import types
 from pydantic import BaseModel, ConfigDict
 
 from sanitizer import Sanitizer, StreamRestorer
+from session_admission import SessionCapacityExceeded, resolve_session
 from usage import BudgetExceeded, Usage
 from usage_observation import (
     RequestObservation,
@@ -1425,20 +1426,6 @@ def _err(message: str, status: int = 500, etype: str = "proxy_error") -> JSONRes
     )
 
 
-def _conv_fingerprint(messages: List[Dict[str, Any]]) -> str:
-    """用首条用户消息做会话指纹：变了就算新会话（额度用完时在这里拦）。"""
-    for m in messages or []:
-        if (m.get("role") or "").lower() == "user":
-            content = m.get("content")
-            raw = (
-                content
-                if isinstance(content, str)
-                else json.dumps(content, ensure_ascii=False, sort_keys=True)
-            )
-            return hashlib.sha1(raw.encode("utf-8", "replace")).hexdigest()[:16]
-    return "empty"
-
-
 def _budget_response(exc: BudgetExceeded) -> JSONResponse:
     return JSONResponse(
         status_code=429,
@@ -1884,6 +1871,12 @@ def healthz() -> Dict[str, Any]:
 def _stats_html(data: Dict[str, Any]) -> str:
     today = data.get("today") or {}
     limits = today.get("limits") or {}
+    scope = data.get("scope") or {}
+    scope_detail = {
+        "all": "全部会话",
+        "unattributed": "历史／无法归属",
+        "session": "会话引用尾号 " + str(scope.get("session") or "")[-8:],
+    }.get(scope.get("kind"), "全部会话")
     cache = today.get("cache_observation") or {}
     ratio = cache.get("token_hit_ratio")
     hit_label = "—" if ratio is None else "{:.1%}".format(ratio)
@@ -1916,7 +1909,7 @@ def _stats_html(data: Dict[str, Any]) -> str:
         if x
     )
     by_model = "".join(
-        "<li>{} <b>{}</b></li>".format(k, v)
+        "<li>{} <b>{}</b></li>".format(html_escape(str(k)), v)
         for k, v in (today.get("by_model") or {}).items()
     )
     return (
@@ -1930,7 +1923,8 @@ def _stats_html(data: Dict[str, Any]) -> str:
  ul{margin:6px 0 0;padding-left:18px} li{margin:2px 0}
 </style>
 <h2>Vertex OpenAI Proxy</h2>
-<div class="sub">DATE · 模式 MODE · 上限 RPMV 次/分 · 日请求 DREQ · 日 token DTOK · 日花费上限 $DLIM</div>
+<div class="sub">统计范围：SCOPEDETAIL</div>
+<div class="sub">DATE · 模式 MODE · 全局上限 RPMV 次/分 · 日请求 DREQ · 日 token DTOK · 日花费上限 $DLIM</div>
 <div class="card">
   <span class="k">今日请求</span> <span class="v">REQ</span> &nbsp;&nbsp;
   <span class="k">今日 tokens</span> <span class="v">TOK</span> &nbsp;&nbsp;
@@ -1944,8 +1938,9 @@ def _stats_html(data: Dict[str, Any]) -> str:
 <div class="sub" style="margin-top:14px">NOTE</div>
 """.replace("HIT", hit_label)
         .replace("CACHEDETAIL", cache_detail)
+        .replace("SCOPEDETAIL", html_escape(scope_detail))
         .replace("COST", "{:.4f}".format(float(today.get("cost") or 0)))
-        .replace("NOTE", note)
+        .replace("NOTE", html_escape(note))
         .replace("MODELS", by_model or "<li style='color:#8b93a7'>暂无</li>")
         .replace("DTOK", "{:,}".format(int(limits.get("daily_tokens", 0) or 0)))
         # 注意：占位符不能含 COST —— 上面的 .replace("COST", ...) 会先把它吃掉
@@ -1962,8 +1957,11 @@ def _stats_html(data: Dict[str, Any]) -> str:
 
 
 @app.get("/stats")
-def stats(days: int = 7, format: str = "json"):
-    data = USAGE.stats(days=max(1, min(days, 90)))
+def stats(days: int = 7, format: str = "json", session: str = ""):
+    try:
+        data = USAGE.stats(days=max(1, min(days, 90)), session=session)
+    except ValueError as exc:
+        return _err(str(exc), 400, "invalid_request_error")
     if (format or "").lower() == "html":
         return HTMLResponse(_stats_html(data))
     return data
@@ -1994,14 +1992,12 @@ async def chat_completions(req: ChatRequest, request: Request):
     model = normalize_model(body.get("model"))
     stream = bool(body.get("stream"))
 
-    # 用量守卫：软着陆 —— 当前会话放行，下一段会话开始才拦
+    if not body.get("messages"):
+        return _err("messages 不能为空", 400, "invalid_request_error")
     try:
-        USAGE.check(
-            new_session=USAGE.session_start(_conv_fingerprint(body.get("messages")))
-        )
-    except BudgetExceeded as exc:
-        log.warning("额度拦截: %s", exc)
-        return _budget_response(exc)
+        identity = resolve_session(body, model, request.headers.get("x-session-id"))
+    except ValueError as exc:
+        return _err(str(exc), 400, "invalid_request_error")
 
     # 出站脱敏：在转换成 Gemini 结构之前，先把密钥/口令/隐私换成占位符
     san = _make_sanitizer()
@@ -2017,12 +2013,37 @@ async def chat_completions(req: ChatRequest, request: Request):
         USAGE,
         model,
         stream,
-        request_summary(body, request.headers.get("user-agent", ""), model),
+        {},
+        session_source=identity.source,
+        session_key=identity.key,
     )
+    admitted = False
+
+    def begin():
+        nonlocal admitted
+        # Prepare locally before granting continuation privileges. Denials
+        # neither create membership nor leave an unfinished request_shape.
+        try:
+            USAGE.admit(identity)
+        except BudgetExceeded as exc:
+            log.warning("额度拦截: %s", exc)
+            return _budget_response(exc)
+        except SessionCapacityExceeded as exc:
+            return _err(str(exc), 503, "session_capacity")
+        admitted = True
+        observation.start_summary(
+            request_summary(
+                body, request.headers.get("user-agent", ""), model, identity
+            )
+        )
+        return None
 
     try:
         # claude-* 走 AnthropicVertex 分支（Gemini 与 Claude 结构不兼容，必须分开转换）
         if model.lower().startswith("claude"):
+            denial = begin()
+            if denial is not None:
+                return denial
             return await _claude_completions(body, san, model, stream, observation)
 
         # AI Studio 本质是 Gemini 官方接口，必须走原生通道：
@@ -2038,6 +2059,9 @@ async def chat_completions(req: ChatRequest, request: Request):
         # 通用 OpenAI 兼容通道（DeepSeek / GLM / Grok / OpenAI / Ollama / 中转站）
         routed = compat.resolve(model) if (compat and backend == "vertex") else None
         if routed:
+            denial = begin()
+            if denial is not None:
+                return denial
             return await _compat_completions(
                 body, san, model, routed, stream, observation
             )
@@ -2050,7 +2074,6 @@ async def chat_completions(req: ChatRequest, request: Request):
         )
 
         if not contents:
-            observation.finish(False, "invalid_request")
             return _err("messages 不能为空", 400, "invalid_request_error")
 
         gemini_tools, tool_config = convert_tools(body)
@@ -2091,6 +2114,9 @@ async def chat_completions(req: ChatRequest, request: Request):
                 log.warning("THINKING_BUDGET=%s 不是整数，已忽略", budget)
 
         config = types.GenerateContentConfig(**cfg) if cfg else None
+        denial = begin()
+        if denial is not None:
+            return denial
         completion_id = "chatcmpl-" + uuid.uuid4().hex[:24]
         created = int(time.time())
 
@@ -2419,14 +2445,15 @@ async def chat_completions(req: ChatRequest, request: Request):
     except BaseException as exc:
         # Covers cancellation while awaiting non-stream responses or opening
         # streams, before the response object can own finalization.
-        observation.finish(
-            False,
-            (
-                "cancelled_or_aborted"
-                if not isinstance(exc, Exception)
-                else "request_error:" + type(exc).__name__
-            ),
-        )
+        if admitted:
+            observation.finish(
+                False,
+                (
+                    "cancelled_or_aborted"
+                    if not isinstance(exc, Exception)
+                    else "request_error:" + type(exc).__name__
+                ),
+            )
         raise
 
 

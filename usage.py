@@ -21,7 +21,8 @@ from collections import Counter, deque
 from datetime import date, datetime, timedelta
 from typing import Any, Dict, List, Optional
 
-from cache_metrics import CacheMetrics
+from session_admission import SessionAdmissions, SessionIdentity
+from usage_stats import SESSION_REF_RE, StatsBucket, record_time, session_reference
 
 log = logging.getLogger("usage")
 
@@ -181,8 +182,9 @@ class Usage:
         # 兜底：总量超过限额这么多倍时，即使当前会话也强制拦（0 = 关闭）
         self.hard_mult = _float_env("LIMIT_HARD_MULTIPLIER", 3.0)
         self.keep_days = _int_env("USAGE_KEEP_DAYS", 14)
-        self._conv_fp = ""
-        self._lock = threading.Lock()
+        self.admissions = SessionAdmissions(_int_env("SESSION_MAX_ADMISSIONS", 1024))
+        self.window: deque = deque()
+        self._lock = threading.RLock()
         self._loaded_day = ""
         self._last_cleanup = 0.0
         self._last_alive = 0.0
@@ -197,7 +199,7 @@ class Usage:
         self.tokens_cached = 0
         self.cost = 0.0
         self.by_model: Counter = Counter()
-        self.window: deque = deque()
+        self.admissions.clear()
 
     def _path(self, day: Optional[str] = None) -> str:
         return os.path.join(self.dir, "%s.jsonl" % (day or _today()))
@@ -322,15 +324,20 @@ class Usage:
                 log.warning("写入用量失败: %s", exc)
         self._cleanup()
 
-    def session_start(self, fp: str) -> bool:
-        """判断这是不是一段新会话（按首条用户消息的指纹）。"""
+    def admit(self, identity: SessionIdentity) -> List[str]:
+        """Atomically check all limits before recording session admission."""
         with self._lock:
-            new = fp != self._conv_fp
-            self._conv_fp = fp
-            return new
+            self._ensure_day()
+            problems = self._check_locked(
+                new_session=not self.admissions.contains(identity)
+            )
+            self.admissions.accept(identity)
+            return problems
 
     def check(self, new_session: bool = False) -> List[str]:
-        """请求入口调用。
+        """Low-level limit check; routes use admit() to establish membership.
+
+        This compatibility API does not create or remember a session.
 
         口径：主看「未命中缓存」的输入 token（命中部分官方打一折），
         另有一条总 token 兜底。
@@ -342,54 +349,55 @@ class Usage:
         """
         with self._lock:
             self._ensure_day()
-            now = time.time()
-            while self.window and now - self.window[0] > 60:
-                self.window.popleft()
-            self.window.append(now)
+            return self._check_locked(new_session)
 
-            problems: List[str] = []
-            retry = 0
-            rpm_hit = bool(self.rpm and len(self.window) > self.rpm)
-            if rpm_hit:
-                problems.append(
-                    "近 60 秒请求数 %d，超过上限 %d" % (len(self.window), self.rpm)
-                )
-            if self.daily_req and self.requests >= self.daily_req:
-                problems.append(
-                    "今日请求 %d 次，超过上限 %d" % (self.requests, self.daily_req)
-                )
-                retry = max(retry, _seconds_to_midnight())
+    def _check_locked(self, new_session: bool) -> List[str]:
+        """Caller holds the same lock used by record() and admission membership."""
+        now = time.time()
+        while self.window and now - self.window[0] > 60:
+            self.window.popleft()
+        self.window.append(now)
 
-            total = self.tokens_in + self.tokens_out
-            uncached = max(0, self.tokens_in - self.tokens_cached)
-            if self.daily_uncached and uncached >= self.daily_uncached:
-                problems.append(
-                    "今日未命中缓存的输入 %d tokens，超过上限 %d"
-                    % (uncached, self.daily_uncached)
-                )
-                retry = max(retry, _seconds_to_midnight())
-            if self.daily_tokens and total >= self.daily_tokens:
-                problems.append(
-                    "今日总用量 %d tokens，超过上限 %d" % (total, self.daily_tokens)
-                )
-                retry = max(retry, _seconds_to_midnight())
-            if self.daily_cost and self.cost >= self.daily_cost:
-                problems.append(
-                    "今日估算花费 $%.2f，超过上限 $%.2f" % (self.cost, self.daily_cost)
-                )
-                retry = max(retry, _seconds_to_midnight())
-
-            # 硬熔断：token 或花费任一超到 N 倍，都强制拦（防 Agent 死循环烧穿）
-            hard = bool(
-                self.hard_mult
-                and (
-                    (self.daily_tokens and total >= self.daily_tokens * self.hard_mult)
-                    or (
-                        self.daily_cost
-                        and self.cost >= self.daily_cost * self.hard_mult
-                    )
-                )
+        problems: List[str] = []
+        retry = 0
+        rpm_hit = bool(self.rpm and len(self.window) > self.rpm)
+        if rpm_hit:
+            problems.append(
+                "近 60 秒请求数 %d，超过上限 %d" % (len(self.window), self.rpm)
             )
+        if self.daily_req and self.requests >= self.daily_req:
+            problems.append(
+                "今日请求 %d 次，超过上限 %d" % (self.requests, self.daily_req)
+            )
+            retry = max(retry, _seconds_to_midnight())
+
+        total = self.tokens_in + self.tokens_out
+        uncached = max(0, self.tokens_in - self.tokens_cached)
+        if self.daily_uncached and uncached >= self.daily_uncached:
+            problems.append(
+                "今日未命中缓存的输入 %d tokens，超过上限 %d"
+                % (uncached, self.daily_uncached)
+            )
+            retry = max(retry, _seconds_to_midnight())
+        if self.daily_tokens and total >= self.daily_tokens:
+            problems.append(
+                "今日总用量 %d tokens，超过上限 %d" % (total, self.daily_tokens)
+            )
+            retry = max(retry, _seconds_to_midnight())
+        if self.daily_cost and self.cost >= self.daily_cost:
+            problems.append(
+                "今日估算花费 $%.2f，超过上限 $%.2f" % (self.cost, self.daily_cost)
+            )
+            retry = max(retry, _seconds_to_midnight())
+
+        # 硬熔断：token 或花费任一超到 N 倍，都强制拦（防 Agent 死循环烧穿）
+        hard = bool(
+            self.hard_mult
+            and (
+                (self.daily_tokens and total >= self.daily_tokens * self.hard_mult)
+                or (self.daily_cost and self.cost >= self.daily_cost * self.hard_mult)
+            )
+        )
 
         if not problems:
             return []
@@ -412,7 +420,7 @@ class Usage:
         if new_session:
             log.warning("[额度拦截] %s（新会话开始，拦截）", text)
             raise BudgetExceeded(
-                text + "；上一段会话已结束，请明天再试或调高限额", retry or 60
+                text + "；本会话尚未获准，请明天再试或调高限额", retry or 60
             )
 
         # 当前会话中途：放过，只在日志里预警，等下一段会话再拦
@@ -432,6 +440,11 @@ class Usage:
                 "tokens_cached": self.tokens_cached,
                 "tokens_uncached": max(0, self.tokens_in - self.tokens_cached),
                 "tokens_total": self.tokens_in + self.tokens_out,
+                "session_admission": {
+                    "tracked": len(self.admissions),
+                    "capacity": self.admissions.capacity,
+                    "lifetime": "process_budget_day",
+                },
                 "cost": round(self.cost, 4),
                 "by_model": dict(self.by_model),
                 "limits": {
@@ -444,89 +457,132 @@ class Usage:
                 },
             }
 
-    def stats(self, days: int = 7) -> Dict[str, Any]:
-        today = date.today()
-        prices = load_prices()
-        discount = cache_discount()
+    def stats(self, days: int = 7, session: str = "") -> Dict[str, Any]:
+        if (
+            session
+            and session != "unattributed"
+            and (not isinstance(session, str) or not SESSION_REF_RE.fullmatch(session))
+        ):
+            raise ValueError("无效的会话统计引用")
+        prices, discount = load_prices(), cache_discount()
+        read_errors: list[str] = []
+
+        def read_day(day: str) -> str:
+            try:
+                with open(self._path(day), encoding="utf-8") as f:
+                    return f.read()
+            except FileNotFoundError:
+                return ""
+            except (OSError, UnicodeError):
+                read_errors.append(day)
+                return ""
+
+        # Capture today's bytes and global budget under the writer's lock.
+        # Parsing and historical reads happen outside it, without blocking I/O
+        # to the model or holding a lock for the whole query window.
+        with self._lock:
+            global_today = self.snapshot()
+            today = date.fromisoformat(global_today["date"])
+            today_text = read_day(today.isoformat())
+        kind = (
+            "all"
+            if not session
+            else "unattributed" if session == "unattributed" else "session"
+        )
         out: Dict[str, Any] = {
-            "today": {},
             "daily": [],
             "errors": [],
             "prices_note": prices_note(),
+            "scope": {"kind": kind, "session": session if kind == "session" else None},
+            "unattributed_requests": 0,
+            "skipped_records": 0,
+            "read_errors": read_errors,
         }
-        missing: set = set()
-        total = {"requests": 0, "tokens": 0, "fail": 0, "cost": 0.0, "cached": 0}
-        cache_total = CacheMetrics()
-
-        for i in range(max(1, days)):
-            cache_day = CacheMetrics()
-            d = today - timedelta(days=i)
-            path = self._path(d.isoformat())
-            row: Dict[str, Any] = {
-                "date": d.isoformat(),
-                "requests": 0,
-                "tokens": 0,
-                "fail": 0,
-                "cost": 0.0,
-                "cached": 0,
-                # 心跳：区分「那天代理没运行」和「运行了但 0 调用」
-                "alive": os.path.exists(self._alive_path(d.isoformat())),
-            }
-            if os.path.exists(path):
+        total, global_total = StatsBucket(), StatsBucket()
+        sessions: dict[str, dict] = {}
+        for i in range(max(1, min(days, 90))):
+            day = (today - timedelta(days=i)).isoformat()
+            text = today_text if i == 0 else read_day(day)
+            selected, all_records = StatsBucket(), StatsBucket()
+            for line in text.splitlines():
+                if not line.strip():
+                    continue
                 try:
-                    with open(path, encoding="utf-8") as f:
-                        for line in f:
-                            line = line.strip()
-                            if not line:
-                                continue
-                            rec = json.loads(line)
-                            cache_day.add(rec)
-                            tin = int(rec.get("in") or 0)
-                            tout = int(rec.get("out") or 0)
-                            row["requests"] += 1
-                            row["tokens"] += tin + tout
-                            if not rec.get("ok", True):
-                                row["fail"] += 1
-                                if len(out["errors"]) < 10:
-                                    out["errors"].append(
-                                        {
-                                            "date": d.isoformat(),
-                                            "ts": rec.get("ts"),
-                                            "model": rec.get("model"),
-                                            "err": rec.get("err", ""),
-                                        }
-                                    )
-                            model = str(rec.get("model") or "")
-                            hit = int(rec.get("cache") or 0)
-                            row["cached"] = row.get("cached", 0) + hit
-                            c = cost_of(prices, model, tin, tout, hit, discount)
-                            if c is None:
-                                if model:
-                                    missing.add(model)
-                            else:
-                                row["cost"] += c
-                except Exception:
-                    pass
-
-            row["cost"] = round(row["cost"], 4)
-            row["cache_observation"] = cache_day.as_dict()
-            cache_total.merge(cache_day)
+                    record = json.loads(line)
+                    if not isinstance(record, dict):
+                        raise ValueError("invalid ledger record")
+                    counts = [
+                        int(record.get(k) or 0) for k in ("in", "out", "cache", "tools")
+                    ]
+                    if min(counts) < 0:
+                        raise ValueError("invalid ledger count")
+                    model = str(record.get("model") or "?")
+                    cost = cost_of(prices, model, *counts[:2], counts[2], discount)
+                except (ValueError, TypeError, OverflowError):
+                    out["skipped_records"] += 1
+                    continue
+                all_records.add(record, cost)
+                ref = session_reference(record)
+                if ref is None:
+                    out["unattributed_requests"] += 1
+                else:
+                    when = record_time(record, day)
+                    group = sessions.setdefault(
+                        ref[0],
+                        {
+                            "ref": ref[0],
+                            "source": ref[1],
+                            "first_seen": when,
+                            "last_seen": when,
+                            "requests": 0,
+                            "models": set(),
+                        },
+                    )
+                    group["requests"] += 1
+                    group["models"].add(model)
+                    group["first_seen"] = min(group["first_seen"], when)
+                    group["last_seen"] = max(group["last_seen"], when)
+                matches = (
+                    not session
+                    or (session == "unattributed" and ref is None)
+                    or (ref is not None and session == ref[0])
+                )
+                if not matches:
+                    continue
+                selected.add(record, cost)
+                if not record.get("ok", True) and len(out["errors"]) < 10:
+                    when = record_time(record, day)
+                    out["errors"].append(
+                        {
+                            "date": day,
+                            "ts": when[11:],
+                            "model": model,
+                            "err": str(record.get("err") or ""),
+                        }
+                    )
+            alive = os.path.exists(self._alive_path(day))
+            row = {"date": day, "alive": alive, **selected.as_dict()}
             if i == 0:
-                snap = self.snapshot()
-                snap["cost"] = row["cost"]
-                snap["cached"] = row["cached"]
-                tin = int(snap.get("tokens_in") or 0)
-                snap["cache_hit_ratio"] = round(row["cached"] / tin, 4) if tin else 0.0
-                snap["alive"] = row["alive"]
-                snap["cache_observation"] = row["cache_observation"]
-                out["today"] = snap
-            for k in ("requests", "tokens", "fail", "cached"):
-                total[k] += row[k]
-            total["cost"] += row["cost"]
+                global_today["alive"] = alive
+                out["today"] = {
+                    **row,
+                    "mode": global_today["mode"],
+                    "limits": global_today["limits"],
+                    "session_admission": global_today["session_admission"],
+                }
+            total.merge(selected)
+            global_total.merge(all_records)
             out["daily"].append(row)
-
-        total["cost"] = round(total["cost"], 4)
-        out["total"] = total
-        total["cache_observation"] = cache_total.as_dict()
-        out["missing_prices"] = sorted(missing)
+        out["total"] = total.as_dict()
+        out["global_today"] = global_today
+        out["missing_prices"] = sorted(total.missing_prices)
+        out["global_missing_prices"] = sorted(global_total.missing_prices)
+        out["sessions"] = [
+            {**group, "models": sorted(group["models"])}
+            for group in sorted(
+                sessions.values(),
+                key=lambda g: (g["last_seen"], g["ref"]),
+                reverse=True,
+            )
+        ]
         return out

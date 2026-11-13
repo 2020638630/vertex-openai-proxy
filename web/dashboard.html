@@ -137,6 +137,11 @@
   .btn-refresh:hover { background: #22304d; border-color: var(--cyan); }
   .btn-refresh svg { width: 13px; height: 13px; stroke: currentColor; fill: none; stroke-width: 2; }
 
+  .session-filter { display:flex; flex-wrap:wrap; align-items:center; gap:8px 12px; padding:0 4px; }
+  .session-filter select { max-width:100%; width:420px; background:var(--panel); color:var(--text); border:1px solid var(--border-light); border-radius:6px; padding:6px 8px; font:inherit; }
+  .session-filter select:disabled { color:var(--text-dim); }
+  .session-hint { color:var(--text-muted); font-size:11px; overflow-wrap:anywhere; }
+
   /* 降级与错误提示 Banner */
   .alert-banner {
     display: none;
@@ -548,6 +553,12 @@
     </div>
   </header>
 
+  <div class="session-filter">
+    <label for="session-filter">会话筛选</label>
+    <select id="session-filter" onchange="changeSession()" disabled aria-describedby="session-hint"><option value="">全部会话</option></select>
+    <span class="session-hint" id="session-hint" role="status">当前筛选：全部会话 · 等待数据</span>
+  </div>
+
   <!-- 降级提示 Banner -->
   <div class="alert-banner" id="alert-banner">
     <span id="alert-msg">数据加载异常，未能成功连接本地网关接口。已展示预备骨架。</span>
@@ -603,7 +614,7 @@
   <!-- 限额水位看板 -->
   <div class="limits-panel">
     <div class="limits-head">
-      <span class="limits-title">今日额度与限流水位</span>
+      <span class="limits-title">全局今日额度与限流水位（所有会话）</span>
       <span style="font-size:11px; color:var(--text-dim);" id="limit-rpm-tag">等待数据</span>
     </div>
     <div class="limits-grid">
@@ -711,6 +722,77 @@
   let countdown = AUTO_REFRESH_SECONDS;
   let lastUpdated = null;
   let isFetching = false;
+  let selectedSession = '';
+  let requestVersion = 0;
+  let activeController = null;
+  let sessionChoices = [];
+  const SESSION_REF = /^s1\.[0-9a-f]{16}\.[0-9a-f]{24}$/;
+
+  function scopeValue(data) {
+    return data.scope.kind === 'session' ? data.scope.session : (data.scope.kind === 'unattributed' ? 'unattributed' : '');
+  }
+
+  function sessionLabel(ref) {
+    if (!ref) return '全部会话';
+    if (ref === 'unattributed') return '无法归属历史';
+    const entry = sessionChoices.find(item => item.ref === ref);
+    return entry ? (entry.source === 'explicit' ? '明确ID会话' : '推定会话') + ' · ' + entry.first_seen + ' · ' + (entry.models.join('、') || '暂无模型') + ' · …' + ref.slice(-8) : '当前引用 · …' + ref.slice(-8) + '（本范围暂无记录）';
+  }
+
+  function renderSessionFilter(data) {
+    const select = document.getElementById('session-filter');
+    const hint = document.getElementById('session-hint');
+    if (!data.scope) {
+      select.disabled = true;
+      hint.textContent = '当前筛选：全部会话 · 服务端尚不支持会话筛选';
+      return;
+    }
+    sessionChoices = data.sessions;
+    let options = '<option value="">全部会话</option><option value="unattributed">无法归属历史 · ' + data.unattributed_requests + ' 条</option>';
+    for (const item of sessionChoices) options += '<option value="' + escapeHTML(item.ref) + '">' + escapeHTML(sessionLabel(item.ref)) + '</option>';
+    if (selectedSession && selectedSession !== 'unattributed' && !sessionChoices.some(item => item.ref === selectedSession)) options += '<option value="' + escapeHTML(selectedSession) + '">' + escapeHTML(sessionLabel(selectedSession)) + '</option>';
+    setHTML(select, options);
+    select.value = selectedSession;
+    select.disabled = false;
+    select.title = selectedSession ? '统计引用：' + selectedSession : '显示全部会话；引用按进程区分，重启后形成新分组';
+    hint.textContent = '当前筛选：' + sessionLabel(selectedSession) + ' · 近7日可归属会话 ' + sessionChoices.length + ' 个 / 无法归属 ' + data.unattributed_requests + ' 条。引用不是原始用户ID，按进程区分；推定分组不等于真实会话。' + ((data.skipped_records || (data.read_errors || []).length) ? ' 部分记录不可读：跳过 ' + (data.skipped_records || 0) + ' 条 / 读取失败 ' + (data.read_errors || []).length + ' 日。' : '') + (loadState === 'stale' ? ' 刷新失败，显示此筛选旧数据。' : '');
+  }
+
+  function clearScopeData() {
+    rawData = null;
+    lastUpdated = null;
+    loadState = 'loading';
+    chartPoints = [];
+    for (const id of ['kpi-cost', 'kpi-tokens', 'kpi-reqs', 'kpi-cache', 'stat-cost', 'stat-uncached', 'stat-tokens', 'stat-reqs', 'gw-mode', 'model-count-tag', 'error-count-tag']) {
+      const el = document.getElementById(id);
+      el.textContent = '—';
+      el.title = '';
+      delete el.__lastHtml;
+    }
+    for (const id of ['kpi-cost-sub', 'kpi-tokens-sub', 'kpi-reqs-sub', 'kpi-cache-sub', 'kpi-cache-detail', 'limit-rpm-tag']) { const el = document.getElementById(id); el.textContent = '等待当前筛选数据'; el.title = ''; }
+    for (const id of ['cost', 'uncached', 'tokens', 'reqs']) {
+      const bar = document.getElementById('bar-' + id);
+      bar.style.width = '0%';
+      bar.style.color = bar.style.background = 'var(--text-dim)';
+    }
+    setHTML(document.getElementById('model-list'), '<div class="empty-state">正在加载当前筛选数据</div>');
+    setHTML(document.getElementById('error-list'), '<div class="empty-state">正在加载当前筛选数据</div>');
+    document.getElementById('price-warning').style.display = 'none';
+    document.getElementById('alert-banner').classList.remove('show');
+    document.getElementById('tooltip').style.display = 'none';
+    const canvas = document.getElementById('trendChart');
+    canvas.getContext('2d').clearRect(0, 0, canvas.width, canvas.height);
+    document.getElementById('session-hint').textContent = '当前筛选：' + sessionLabel(selectedSession) + ' · 尚未加载';
+  }
+
+  function changeSession() {
+    const value = document.getElementById('session-filter').value;
+    if (value !== '' && value !== 'unattributed' && !SESSION_REF.test(value)) return;
+    if (value === selectedSession) return;
+    selectedSession = value;
+    clearScopeData();
+    return fetchData({ switchScope: true });
+  }
 
   // 工具函数：千分位格式化
   // 数字显示模式：false = 完整（1,234,567），true = 带单位（123.5万 / 1.23亿）
@@ -821,6 +903,15 @@
     const validRow = row => record(row) && numericFields.every(key => row[key] === undefined || number(row[key])) &&
       (row.cache_observation === undefined || validCache(row.cache_observation));
     const strings = (row, keys) => keys.every(key => row[key] === undefined || typeof row[key] === 'string');
+    if (data && (data.scope !== undefined || data.sessions !== undefined || data.global_today !== undefined)) {
+      if (!record(data.scope) || !['all', 'session', 'unattributed'].includes(data.scope.kind) ||
+          (data.scope.kind === 'session' && !SESSION_REF.test(data.scope.session)) ||
+          !Array.isArray(data.sessions) || !data.sessions.every(item => record(item) && SESSION_REF.test(item.ref) && ['explicit', 'inferred'].includes(item.source) && typeof item.first_seen === 'string' && typeof item.last_seen === 'string' && number(item.requests) && Array.isArray(item.models) && item.models.every(name => typeof name === 'string')) ||
+          !number(data.unattributed_requests) || !validRow(data.global_today) || !number(data.global_today.requests) || !number(data.global_today.cost) || !number(data.global_today.tokens_total === undefined ? data.global_today.tokens : data.global_today.tokens_total) || !number(data.global_today.tokens_uncached) || !record(data.global_today.limits) || !strings(data.global_today, ['mode']) ||
+          (data.global_today.limits !== undefined && (!record(data.global_today.limits) || !Object.values(data.global_today.limits).every(number))) ||
+          (data.global_missing_prices !== undefined && (!Array.isArray(data.global_missing_prices) || !data.global_missing_prices.every(name => typeof name === 'string')))) throw new Error('会话监控数据格式无效');
+    }
+    if (data && ((data.skipped_records !== undefined && !number(data.skipped_records)) || (data.read_errors !== undefined && (!Array.isArray(data.read_errors) || !data.read_errors.every(value => typeof value === 'string'))))) throw new Error('监控覆盖信息格式无效');
     if (!record(data) || !validRow(data.today) || !validRow(data.total) || !Array.isArray(data.daily) ||
         !data.daily.every(row => validRow(row) && strings(row, ['date'])) ||
         (data.today.limits !== undefined && (!record(data.today.limits) || !Object.values(data.today.limits).every(number))) ||
@@ -836,15 +927,17 @@
   function render(data) {
     validateData(data);
     const today = data.today || {};
-    const limits = today.limits || {};
+    const globalToday = data.global_today || today;
+    const limits = globalToday.limits || {};
     const total = data.total || {};
 
     // 连接状态由取数流程维护；本地数字格式切换不能清除刷新失败提示。
     // 状态标识
-    document.getElementById('gw-mode').textContent = today.mode || 'READY';
-    const missing = Array.isArray(data.missing_prices) ? data.missing_prices : [];
+    document.getElementById('gw-mode').textContent = globalToday.mode || 'READY';
+    renderSessionFilter(data);
+    const missing = data.global_missing_prices || data.missing_prices || [];
     const warning = document.getElementById('price-warning');
-    warning.textContent = missing.length ? '缺价提醒：近7日查询范围内以下模型缺少价格，估算金额不完整；未知价格不代表免费：' + missing.join('、') : '';
+    warning.textContent = missing.length ? '缺价提醒：' + (data.scope ? '全局' : '') + '近7日查询范围内以下模型缺少价格，估算金额不完整；未知价格不代表免费：' + missing.join('、') : '';
     warning.style.display = missing.length ? 'block' : 'none';
 
     // 1. KPI：今日花费
@@ -890,7 +983,7 @@
     document.getElementById('limit-rpm-tag').textContent = '限流: ' + (limits.rpm > 0 ? limits.rpm + ' RPM' : '未启用') + ' · 硬限额: ' + (limits.hard_multiplier > 0 ? limits.hard_multiplier + 'x' : '未启用');
 
     // 今日花费 水位（主口径：按钱算比按 token 算合理）
-    const costVal = typeof today.cost === 'number' ? today.cost : 0;
+    const costVal = typeof globalToday.cost === 'number' ? globalToday.cost : 0;
     const costLimit = limits.daily_cost || 0;
     const costItem = document.getElementById('stat-cost');
     if (costItem) {
@@ -912,7 +1005,7 @@
     }
 
     // 未命中 Token 水位
-    const uncachedVal = today.tokens_uncached || 0;
+    const uncachedVal = globalToday.tokens_uncached || 0;
     const uncachedLimit = limits.daily_uncached || 0;
     const uncachedPct = limitStat(uncachedVal, uncachedLimit).pct;
     setHTML(document.getElementById('stat-uncached'), limitStat(uncachedVal, uncachedLimit).html);
@@ -922,7 +1015,7 @@
     barUncached.style.color = uncachedPct > 90 ? 'var(--rose)' : (uncachedPct > 70 ? 'var(--amber)' : 'var(--cyan)');
 
     // 总 Token 水位
-    const tokensVal = tokTotal;
+    const tokensVal = globalToday.tokens_total || globalToday.tokens || 0;
     const tokensLimit = limits.daily_tokens || 0;
     const tokensPct = limitStat(tokensVal, tokensLimit).pct;
     setHTML(document.getElementById('stat-tokens'), limitStat(tokensVal, tokensLimit).html);
@@ -933,8 +1026,8 @@
 
     // 请求数水位
     const reqLimit = limits.daily_requests || 0;
-    const reqPct = limitStat(reqs, reqLimit).pct;
-    setHTML(document.getElementById('stat-reqs'), limitStat(reqs, reqLimit).html);
+    const reqPct = limitStat(globalToday.requests || 0, reqLimit).pct;
+    setHTML(document.getElementById('stat-reqs'), limitStat(globalToday.requests || 0, reqLimit).html);
     const barReqs = document.getElementById('bar-reqs');
     barReqs.style.width = reqPct + '%';
     barReqs.style.background = reqPct > 90 ? 'var(--rose)' : (reqPct > 70 ? 'var(--amber)' : 'var(--blue)');
@@ -1305,12 +1398,16 @@
 
   // 核心取数逻辑与兜底异常处理
   async function fetchData(options) {
-    if (isFetching) return;
+    if (isFetching && !(options && options.switchScope)) return;
+    if (activeController) activeController.abort();
+    const version = ++requestVersion;
+    const requestedSession = selectedSession;
     isFetching = true;
     resetCountdown();
     const dot = document.getElementById('status-dot');
     const statusText = document.getElementById('status-text');
     const controller = new AbortController();
+    activeController = controller;
     let timeout;
     if (loadState !== 'stale') {
       dot.className = 'status-dot loading';
@@ -1320,7 +1417,7 @@
       // Race also bounds JSON parsing, even when a fetch implementation ignores abort.
       const data = await Promise.race([
         (async () => {
-          const response = await fetch('/stats?days=7', { signal: controller.signal });
+          const response = await fetch('/stats?days=7' + (requestedSession ? '&session=' + encodeURIComponent(requestedSession) : ''), { signal: controller.signal });
           if (!response.ok) throw new Error('HTTP ' + response.status);
           const result = await response.json();
           validateData(result);
@@ -1330,26 +1427,34 @@
           timeout = setTimeout(() => { reject(new Error('请求超时（10秒）')); controller.abort(); }, REQUEST_TIMEOUT_MS);
         })
       ]);
+      if (version !== requestVersion || requestedSession !== selectedSession) return;
+      if (data.scope ? scopeValue(data) !== requestedSession : requestedSession !== '') throw new Error('服务端返回的筛选范围与当前选择不一致');
       render(data);
       lastUpdated = new Date();
       loadState = 'ready';
+      renderSessionFilter(data);
       dot.className = 'status-dot online';
       statusText.textContent = (data.today.requests || 0) > 0 ? '已加载' : '已连接 · 今日暂无调用';
       document.getElementById('alert-banner').classList.remove('show');
     } catch (err) {
+      if (version !== requestVersion || requestedSession !== selectedSession) return;
+      document.getElementById('session-hint').textContent = '当前筛选：' + sessionLabel(selectedSession) + (lastUpdated ? ' · 刷新失败，显示此筛选上次成功数据' : ' · 加载失败，尚无此筛选数据');
       loadState = lastUpdated ? 'stale' : 'error';
       dot.className = 'status-dot error';
       statusText.textContent = lastUpdated ? '刷新失败 · 旧数据' : '首次加载失败';
       document.getElementById('alert-msg').textContent = '无法获取网关监控数据：' + err.message + (lastUpdated ? '。当前保留上次成功数据，最后成功于 ' + lastUpdated.toLocaleString('zh-CN', { hour12: false }) + '。' : '。尚无可用数据，请重试连接。');
       document.getElementById('alert-banner').classList.add('show');
       if (!lastUpdated) {
-        document.getElementById('model-list').textContent = '加载失败，暂无可用模型数据';
-        document.getElementById('error-list').textContent = '加载失败，错误记录未知';
+        setHTML(document.getElementById('model-list'), '<div class="empty-state">加载失败，暂无可用模型数据</div>');
+        setHTML(document.getElementById('error-list'), '<div class="empty-state">加载失败，错误记录未知</div>');
       }
     } finally {
       clearTimeout(timeout);
-      isFetching = false;
-      renderFooter();
+      if (version === requestVersion) {
+        isFetching = false;
+        activeController = null;
+        renderFooter();
+      }
     }
   }
 
