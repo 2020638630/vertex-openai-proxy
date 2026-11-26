@@ -15,11 +15,14 @@ from __future__ import annotations
 import json
 import logging
 import os
+import threading
+from pathlib import Path
 from typing import Any, Dict, Iterator, List, Optional, Tuple
 from urllib.parse import quote, urlparse
 
 import httpx
 from dotenv import dotenv_values
+from local_settings import write_json_atomic
 
 log = logging.getLogger("openai-compat")
 
@@ -30,6 +33,7 @@ CONFIG_FILE = os.getenv("PROVIDERS_FILE") or os.path.join(
 ENV_FILE = os.getenv("ENV_FILE") or os.path.join(
     os.path.dirname(os.path.abspath(__file__)), ".env"
 )
+_PROVIDER_WRITE_LOCK = threading.Lock()
 
 # 透传给上游的字段白名单（其余字段丢弃，避免上游报 unknown field）
 _PASS_FIELDS = (
@@ -50,6 +54,7 @@ _PASS_FIELDS = (
 )
 
 _LOCAL_HOSTS = ("127.0.0.1", "localhost", "::1", "0.0.0.0")
+_IMAGE_FIELDS = ("prompt", "size", "n", "steps", "seed", "response_format")
 
 
 # --------------------------------------------------------------------------
@@ -72,6 +77,19 @@ def load_providers(path: Optional[str] = None) -> Dict[str, Dict[str, Any]]:
 
 def _usable(cfg: Dict[str, Any]) -> bool:
     return bool((cfg.get("base_url") or "").strip())
+
+
+def set_provider_models(name: str, models: list[str]) -> None:
+    """Edit only the configured model list, preserving endpoints and credentials."""
+    with _PROVIDER_WRITE_LOCK:
+        path = Path(CONFIG_FILE)
+        raw = json.loads(path.read_text(encoding="utf-8"))
+        if not isinstance(raw, dict):
+            raise ValueError("Invalid providers file")
+        if name.startswith("_") or not isinstance(raw.get(name), dict):
+            raise KeyError(name)
+        raw[name]["models"] = list(dict.fromkeys(models))
+        write_json_atomic(path, raw)
 
 
 def resolve(
@@ -230,9 +248,17 @@ def _timeout() -> float:
         return 600.0
 
 
-def _client(url: str, cfg: Optional[Dict[str, Any]] = None) -> httpx.Client:
+def _client(
+    url: str,
+    cfg: Optional[Dict[str, Any]] = None,
+    *,
+    timeout: Optional[httpx.Timeout] = None,
+) -> httpx.Client:
     proxy = _proxy_for(url, cfg)
-    kwargs: Dict[str, Any] = {"timeout": _timeout(), "trust_env": False}
+    kwargs: Dict[str, Any] = {
+        "timeout": _timeout() if timeout is None else timeout,
+        "trust_env": False,
+    }
     if proxy:
         kwargs["proxy"] = proxy
     return httpx.Client(**kwargs)
@@ -268,6 +294,47 @@ def post_json(cfg: Dict[str, Any], payload: Dict[str, Any]) -> Dict[str, Any]:
         r = c.post(url, json=payload, headers=_headers(cfg))
     _check(r)
     return r.json()
+
+
+def forward_images_generations(
+    body: Dict[str, Any], upstream_model: str, cfg: Dict[str, Any]
+) -> Tuple[int, Dict[str, Any]]:
+    """Forward an already scrubbed prompt and keep upstream errors free of content."""
+    url = cfg["base_url"].strip().rstrip("/") + "/images/generations"
+    payload = {key: body[key] for key in _IMAGE_FIELDS if key in body}
+    payload["model"] = upstream_model
+
+    def error(status: int, message: str) -> Tuple[int, Dict[str, Any]]:
+        return status, {
+            "error": {"message": message, "type": "upstream_error", "code": status}
+        }
+
+    try:
+        with _client(
+            url, cfg, timeout=httpx.Timeout(30.0, connect=5.0, read=300.0)
+        ) as c:
+            response = c.post(url, json=payload, headers=_headers(cfg))
+    except (httpx.ConnectError, httpx.ConnectTimeout):
+        return error(503, "无法连接生图服务，请检查 Colab 服务和本地端口转发。")
+    except httpx.TimeoutException:
+        return error(
+            502, "等待生图服务响应超时，请检查 Colab 服务、队列和本地端口转发。"
+        )
+    except (httpx.HTTPError, httpx.InvalidURL):
+        return error(502, "生图服务通信失败，请检查上游服务和本地端口转发。")
+
+    status = response.status_code
+    if 400 <= status <= 599:
+        return error(status, f"生图服务返回 HTTP {status}，详情请查看上游服务日志。")
+    if response.is_success:
+        try:
+            data = response.json()
+        except ValueError:
+            pass
+        else:
+            if isinstance(data, dict):
+                return status, data
+    return error(502, "生图服务返回了无效的 JSON 响应。")
 
 
 def iter_chunks(

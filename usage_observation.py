@@ -367,7 +367,9 @@ class RequestObservation:
             self.observe_signatures()
             self.signature_cache[event] = self.signature_cache.get(event, 0) + count
 
-    def finish(self, ok: bool, error: str = "") -> None:
+    def finish(
+        self, ok: bool, error: str = "", *, status_code: int | None = None
+    ) -> None:
         if self.done:
             return
         self.done = True
@@ -388,6 +390,8 @@ class RequestObservation:
         }
         if self.session_source:
             metadata["session_source"] = self.session_source
+        if status_code is not None:
+            metadata["status_code"] = status_code
         if self.session_ref:
             metadata["session_ref"] = self.session_ref
         if self.signature_cache:

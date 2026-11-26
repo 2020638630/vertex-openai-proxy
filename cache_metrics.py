@@ -26,6 +26,8 @@ class CacheMetrics:
         observation = record.get("observation")
         if not isinstance(observation, dict):
             observation = {}
+        if observation.get("usage_scope") == "image_generation":
+            return
         reported = observation.get("cache_reported")
         cached = record.get("cache")
         tin = record.get("in")

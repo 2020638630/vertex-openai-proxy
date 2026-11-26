@@ -14,13 +14,18 @@ from __future__ import annotations
 
 import json
 import logging
+import math
 import os
 import threading
 import time
 from collections import Counter, deque
 from datetime import date, datetime, timedelta
+from pathlib import Path
 from typing import Any, Dict, List, Optional
 
+from pydantic import ValidationError
+
+from local_settings import BudgetSettings, ModelPriceSettings, write_json_atomic
 from session_admission import SessionAdmissions, SessionIdentity
 from usage_stats import SESSION_REF_RE, StatsBucket, record_time, session_reference
 
@@ -58,7 +63,7 @@ def _today() -> str:
 
 
 # --------------------------------------------------------------------------
-# 价格表（可选，只用于估算花费，不参与拦截）
+# 价格表（用于估算费用和金额限额）
 # --------------------------------------------------------------------------
 def _price_path() -> str:
     return os.getenv("PRICES_FILE") or os.path.join(
@@ -69,7 +74,8 @@ def _price_path() -> str:
 def _read_price_file_raw() -> Dict[str, Any]:
     try:
         with open(_price_path(), encoding="utf-8") as f:
-            return json.load(f) or {}
+            raw = json.load(f)
+            return raw if isinstance(raw, dict) else {}
     except (OSError, ValueError):
         return {}
 
@@ -85,11 +91,16 @@ def cache_discount() -> float:
 def _fx_rates(raw: Dict[str, Any]) -> Dict[str, float]:
     """读取 _fx 汇率表，统一折算成 USD（各家官网有的用人民币报价）。"""
     rates = {"USD": 1.0}
-    for cur, val in (raw.get("_fx") or {}).items():
+    configured = raw.get("_fx")
+    if not isinstance(configured, dict):
+        return rates
+    for cur, val in configured.items():
         try:
-            rates[str(cur).upper()] = float(val)
+            rate = float(val)
         except (TypeError, ValueError):
             continue
+        if math.isfinite(rate) and rate > 0 and cur.upper() != "USD":
+            rates[cur.upper()] = rate
     return rates
 
 
@@ -120,6 +131,26 @@ def load_prices() -> Dict[str, Dict[str, float]]:
 
 def prices_note() -> str:
     return str(_read_price_file_raw().get("_note") or "")
+
+
+def model_price_settings() -> dict:
+    raw = _read_price_file_raw()
+    prices = {}
+    for model, entry in raw.items():
+        if model.startswith("_") or not isinstance(entry, dict):
+            continue
+        try:
+            settings = ModelPriceSettings(
+                model=model,
+                currency=str(entry.get("currency") or "USD").upper(),
+                input=entry.get("in"),
+                output=entry.get("out"),
+                cached_input=entry.get("cached_in"),
+            )
+        except ValidationError:
+            continue
+        prices[model] = settings.model_dump(exclude={"model"})
+    return {"prices": prices, "currencies": sorted(_fx_rates(raw))}
 
 
 def cost_of(
@@ -157,18 +188,20 @@ _PRICE_CACHE: Dict[str, Any] = {"mtime": -1.0, "prices": {}}
 
 def _prices_cached() -> Dict[str, Dict[str, float]]:
     """按 mtime 缓存价格表：check() 每请求都要算钱，不能每次都读盘。"""
+    path = _price_path()
     try:
-        mtime = os.path.getmtime(_price_path())
+        mtime = os.stat(path).st_mtime_ns
     except OSError:
-        mtime = -1.0
-    if mtime != _PRICE_CACHE["mtime"]:
-        _PRICE_CACHE["mtime"] = mtime
-        _PRICE_CACHE["prices"] = load_prices()
+        mtime = None
+    if (path, mtime) != (_PRICE_CACHE.get("path"), _PRICE_CACHE["mtime"]):
+        _PRICE_CACHE.update(path=path, mtime=mtime, prices=load_prices())
     return _PRICE_CACHE["prices"]
 
 
 class Usage:
-    def __init__(self, data_dir: Optional[str] = None) -> None:
+    def __init__(
+        self, data_dir: Optional[str] = None, *, budget_file: Path | None = None
+    ) -> None:
         self.dir = data_dir or DEFAULT_DIR
         self.mode = (os.getenv("LIMIT_MODE") or "warn").strip().lower()
         self.rpm = _int_env("RPM_LIMIT", 30)
@@ -188,7 +221,75 @@ class Usage:
         self._loaded_day = ""
         self._last_cleanup = 0.0
         self._last_alive = 0.0
+        self.budget_file = budget_file
+        if budget_file is not None:
+            try:
+                settings = BudgetSettings.model_validate_json(
+                    budget_file.read_text(encoding="utf-8")
+                )
+            except FileNotFoundError:
+                pass
+            else:
+                self._apply_budget(settings)
         self._reset()
+
+    def _apply_budget(self, settings: BudgetSettings) -> None:
+        for name, value in settings.model_dump().items():
+            setattr(self, name, value)
+
+    def budget_settings(self) -> dict:
+        with self._lock:
+            return {name: getattr(self, name) for name in BudgetSettings.model_fields}
+
+    def save_budget(self, settings: BudgetSettings) -> None:
+        if self.budget_file is None:
+            raise OSError("Budget settings file is not configured")
+        with self._lock:
+            write_json_atomic(self.budget_file, settings.model_dump())
+            self._apply_budget(settings)
+
+    def save_model_price(self, settings: ModelPriceSettings) -> None:
+        with self._lock:
+            path = Path(_price_path())
+            try:
+                raw = json.loads(path.read_text(encoding="utf-8"))
+            except FileNotFoundError:
+                raw = {}
+            if not isinstance(raw, dict):
+                raise ValueError("Invalid price file")
+            if settings.currency not in _fx_rates(raw):
+                raise ValueError("Unknown currency")
+            entry = raw.get(settings.model)
+            entry = dict(entry) if isinstance(entry, dict) else {}
+            entry.update(
+                {
+                    "in": settings.input,
+                    "out": settings.output,
+                    "currency": settings.currency,
+                }
+            )
+            if settings.cached_input is None:
+                entry.pop("cached_in", None)
+            else:
+                entry["cached_in"] = settings.cached_input
+            raw[settings.model] = entry
+
+            self._ensure_day()
+            write_json_atomic(path, raw)
+            _PRICE_CACHE["mtime"] = None
+            prices, discount = _prices_cached(), cache_discount()
+            self.cost = sum(
+                cost_of(
+                    prices,
+                    model,
+                    counts["in"],
+                    counts["out"],
+                    counts["cache"],
+                    discount,
+                )
+                or 0.0
+                for model, counts in self._model_tokens.items()
+            )
 
     # ---------------------------------------------------------------- 内部
     def _reset(self) -> None:
@@ -199,6 +300,7 @@ class Usage:
         self.tokens_cached = 0
         self.cost = 0.0
         self.by_model: Counter = Counter()
+        self._model_tokens: dict[str, Counter] = {}
         self.admissions.clear()
 
     def _path(self, day: Optional[str] = None) -> str:
@@ -245,19 +347,24 @@ class Usage:
         self.requests += 1
         if not rec.get("ok", True):
             self.fail += 1
-        self.tokens_in += int(rec.get("in") or 0)
-        self.tokens_out += int(rec.get("out") or 0)
-        self.tokens_cached += int(rec.get("cache") or 0)
+        tin, tout, cached = (int(rec.get(key) or 0) for key in ("in", "out", "cache"))
+        self.tokens_in += tin
+        self.tokens_out += tout
+        self.tokens_cached += cached
         model = str(rec.get("model") or "?")
         self.by_model[model] += 1
+        counts = self._model_tokens.setdefault(model, Counter())
+        counts["in"] += max(0, tin)
+        counts["out"] += tout
+        counts["cache"] += max(0, min(tin, cached))
         # 当日花费也要增量累计：限额按钱算，check() 不能每次都重算整个账本
         self.cost += (
             cost_of(
                 _prices_cached(),
                 model,
-                int(rec.get("in") or 0),
-                int(rec.get("out") or 0),
-                int(rec.get("cache") or 0),
+                tin,
+                tout,
+                cached,
                 cache_discount(),
             )
             or 0.0
@@ -464,7 +571,6 @@ class Usage:
             and (not isinstance(session, str) or not SESSION_REF_RE.fullmatch(session))
         ):
             raise ValueError("无效的会话统计引用")
-        prices, discount = load_prices(), cache_discount()
         read_errors: list[str] = []
 
         def read_day(day: str) -> str:
@@ -481,6 +587,7 @@ class Usage:
         # Parsing and historical reads happen outside it, without blocking I/O
         # to the model or holding a lock for the whole query window.
         with self._lock:
+            prices, discount, note = load_prices(), cache_discount(), prices_note()
             global_today = self.snapshot()
             today = date.fromisoformat(global_today["date"])
             today_text = read_day(today.isoformat())
@@ -492,7 +599,7 @@ class Usage:
         out: Dict[str, Any] = {
             "daily": [],
             "errors": [],
-            "prices_note": prices_note(),
+            "prices_note": note,
             "scope": {"kind": kind, "session": session if kind == "session" else None},
             "unattributed_requests": 0,
             "skipped_records": 0,
@@ -517,7 +624,16 @@ class Usage:
                     if min(counts) < 0:
                         raise ValueError("invalid ledger count")
                     model = str(record.get("model") or "?")
-                    cost = cost_of(prices, model, *counts[:2], counts[2], discount)
+                    observation = record.get("observation")
+                    is_image = (
+                        isinstance(observation, dict)
+                        and observation.get("usage_scope") == "image_generation"
+                    )
+                    cost = (
+                        0.0
+                        if is_image
+                        else cost_of(prices, model, *counts[:2], counts[2], discount)
+                    )
                 except (ValueError, TypeError, OverflowError):
                     out["skipped_records"] += 1
                     continue
@@ -552,12 +668,22 @@ class Usage:
                 selected.add(record, cost)
                 if not record.get("ok", True) and len(out["errors"]) < 10:
                     when = record_time(record, day)
+                    status_code = (
+                        observation.get("status_code")
+                        if isinstance(observation, dict)
+                        else None
+                    )
                     out["errors"].append(
                         {
                             "date": day,
                             "ts": when[11:],
                             "model": model,
                             "err": str(record.get("err") or ""),
+                            **(
+                                {"status_code": status_code}
+                                if type(status_code) is int
+                                else {}
+                            ),
                         }
                     )
             alive = os.path.exists(self._alive_path(day))

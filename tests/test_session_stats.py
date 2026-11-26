@@ -221,7 +221,9 @@ def test_bad_line_does_not_hide_later_records_or_create_fake_coverage(ledger):
 def test_route_persists_private_reference_with_diagnostics_disabled(
     ledger, monkeypatch
 ):
-    monkeypatch.setattr(compat, "resolve", lambda m: ("offline", m, {}))
+    monkeypatch.setattr(
+        compat, "resolve", lambda m: ("offline", m.split("/", 1)[1], {})
+    )
     monkeypatch.setattr(
         compat,
         "post_json",

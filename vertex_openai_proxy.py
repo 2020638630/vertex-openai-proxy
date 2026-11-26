@@ -28,6 +28,7 @@ import threading
 import time
 import uuid
 from collections import OrderedDict
+from pathlib import Path
 from typing import Any, Dict, List, Optional, Tuple
 
 from dotenv import load_dotenv
@@ -38,16 +39,25 @@ load_dotenv(override=True)
 import anyio
 import httpx
 from fastapi import FastAPI, Request
+from fastapi.exception_handlers import request_validation_exception_handler
+from fastapi.exceptions import RequestValidationError
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import HTMLResponse, JSONResponse, StreamingResponse
 from starlette.concurrency import run_in_threadpool
 from google import genai
 from google.genai import types
-from pydantic import BaseModel, ConfigDict
+from pydantic import BaseModel, ConfigDict, StrictBool
 
+from local_settings import BudgetSettings, ModelListSettings, ModelPriceSettings
+from provider_control import (
+    ColabRuntime,
+    ProviderStateError,
+    ProviderSwitches,
+    colab_health,
+)
 from sanitizer import Sanitizer, StreamRestorer
 from session_admission import SessionCapacityExceeded, resolve_session
-from usage import BudgetExceeded, Usage
+from usage import BudgetExceeded, Usage, model_price_settings
 from usage_observation import (
     RequestObservation,
     StreamToolCounter,
@@ -125,7 +135,9 @@ def setup_logging() -> str:
 log = logging.getLogger("vertex-proxy")
 LOG_FILE = setup_logging()
 
-USAGE = Usage()
+USAGE = Usage(
+    budget_file=Path(__file__).resolve().parent / "data" / "budget-settings.json"
+)
 START_TS = time.time()
 USAGE.touch_alive(force=True)  # 启动即落一次心跳，区分「没运行」与「0 调用」
 
@@ -334,6 +346,12 @@ _load_sig_cache()
 
 
 app = FastAPI(title="Vertex AI OpenAI-Compatible Proxy", version="1.0.0")
+PROVIDER_SWITCHES = ProviderSwitches(
+    Path(__file__).resolve().parent / "data" / "provider-switches.json"
+)
+COLAB_RUNTIME = ColabRuntime(
+    Path(__file__).resolve().parents[1] / "Google-Colab" / "qwen_image_cli.py"
+)
 app.add_middleware(
     CORSMiddleware,
     allow_origins=["*"],
@@ -487,6 +505,22 @@ class ChatRequest(BaseModel):
     max_completion_tokens: Optional[int] = None
     stop: Optional[Any] = None
     response_format: Optional[Dict[str, Any]] = None
+
+
+class ImageGenerationRequest(BaseModel):
+    model_config = ConfigDict(extra="ignore")
+
+    model: str
+    prompt: str
+    size: str = "1024x1024"
+    n: int = 1
+    steps: int = 30
+    seed: int = -1
+    response_format: str = "b64_json"
+
+
+class ProviderSwitchRequest(BaseModel):
+    enabled: StrictBool
 
 
 # --------------------------------------------------------------------------
@@ -1426,13 +1460,29 @@ def _err(message: str, status: int = 500, etype: str = "proxy_error") -> JSONRes
     )
 
 
+@app.exception_handler(ProviderStateError)
+async def _provider_state_error(request: Request, exc: ProviderStateError):
+    return _err("无法读取通道开关配置，请检查 data/provider-switches.json。", 503)
+
+
+@app.exception_handler(RequestValidationError)
+async def _validation_error(request: Request, exc: RequestValidationError):
+    if request.scope.get("endpoint") is images_generations:
+        return _err(
+            "生图请求格式无效，请检查 model、prompt 和参数类型。",
+            400,
+            "invalid_request_error",
+        )
+    return await request_validation_exception_handler(request, exc)
+
+
 def _budget_response(exc: BudgetExceeded) -> JSONResponse:
     return JSONResponse(
         status_code=429,
         content={
             "error": {
                 "message": "[额度] %s。明日 00:00 自动重置；"
-                "也可调高 .env 里的 DAILY_UNCACHED_LIMIT / DAILY_TOKEN_LIMIT" % exc,
+                "可在看板的「模型与服务」中调整限额" % exc,
                 "type": "rate_limit",
                 "code": 429,
             }
@@ -1538,6 +1588,7 @@ async def _compat_completions(
 ):
     provider, upstream_model, cfg = routed
     observation.provider = provider
+    observation.model = f"{provider}/{upstream_model}"
     observation.snapshot = UsageSnapshot("compat")
     payload = compat.build_payload(body, upstream_model)
     if payload.get("max_tokens") is not None:
@@ -1844,8 +1895,9 @@ def list_models() -> Dict[str, Any]:
     data = [_model_entry(m, "google", now) for m in MODELS]
     # 通用通道里配置的模型，统一以 provider/model 形式暴露，客户端可直接选
     if compat:
+        disabled = PROVIDER_SWITCHES.disabled()
         for name, cfg in compat.load_providers().items():
-            if not (cfg.get("base_url") or "").strip():
+            if name in disabled or not (cfg.get("base_url") or "").strip():
                 continue
             for m in cfg.get("models") or []:
                 data.append(_model_entry("%s/%s" % (name, m), name, now))
@@ -1986,6 +2038,197 @@ def dashboard():
         return _err("读取 web/dashboard.html 失败: %s" % exc, 500, "io_error")
 
 
+def _can_manage_providers(request: Request) -> bool:
+    host = request.headers.get("host", "")
+    if (
+        not request.client
+        or request.client.host not in ("127.0.0.1", "::1")
+        or not re.fullmatch(r"(?:localhost|127\.0\.0\.1|\[::1\])(?::[0-9]+)?", host)
+    ):
+        return False
+    origin = request.headers.get("origin")
+    if origin is None:
+        return request.method == "GET"
+    return origin == f"{request.url.scheme}://{host}"
+
+
+@app.get("/model-settings", response_class=HTMLResponse)
+def model_settings(request: Request):
+    if not _can_manage_providers(request):
+        return _err("模型管理仅限本机访问", 403)
+    page = Path(__file__).resolve().parent / "web" / "model-settings.html"
+    try:
+        return HTMLResponse(
+            page.read_text(encoding="utf-8"),
+            headers={
+                "Cache-Control": "no-store",
+                "Content-Security-Policy": "frame-ancestors 'none'",
+            },
+        )
+    except OSError:
+        return _err("无法读取模型管理页面", 500)
+
+
+@app.get("/local/provider-settings")
+def provider_settings(request: Request):
+    if not _can_manage_providers(request):
+        return _err("模型管理仅限本机访问", 403)
+    disabled = PROVIDER_SWITCHES.disabled()
+    providers = compat.load_providers() if compat else {}
+    return JSONResponse(
+        {
+            "providers": [
+                {
+                    "name": name,
+                    "models": [f"{name}/{m}" for m in cfg.get("models") or []],
+                    "upstream_models": cfg.get("models") or [],
+                    "configured": bool((cfg.get("base_url") or "").strip()),
+                    "enabled": name not in disabled,
+                    "kind": "image" if cfg.get("image_generation") is True else "chat",
+                }
+                for name, cfg in providers.items()
+            ],
+            "native_models": MODELS,
+            "colab_stop_available": COLAB_RUNTIME.available(),
+        },
+        headers={"Cache-Control": "no-store"},
+    )
+
+
+@app.put("/local/provider-settings/{name}")
+def set_provider_enabled(name: str, req: ProviderSwitchRequest, request: Request):
+    if not _can_manage_providers(request):
+        return _err("模型管理仅限本机同源访问", 403)
+    cfg = compat.load_providers().get(name) if compat else None
+    if not cfg or not (cfg.get("base_url") or "").strip():
+        return _err("通道不存在或尚未配置", 404)
+    try:
+        PROVIDER_SWITCHES.set_enabled(name, req.enabled)
+    except OSError:
+        return _err("通道开关保存失败", 503)
+    return {"name": name, "enabled": req.enabled}
+
+
+@app.put("/local/provider-settings/{name}/models")
+def set_provider_models(name: str, req: ModelListSettings, request: Request):
+    if not _can_manage_providers(request):
+        return _err("模型配置仅限本机同源访问", 403)
+    if not compat:
+        return _err("兼容通道不可用", 503)
+    try:
+        compat.set_provider_models(name, req.models)
+    except KeyError:
+        return _err("通道不存在", 404)
+    except (OSError, ValueError):
+        return _err("模型列表保存失败，请检查 providers.json", 503)
+    return {"name": name}
+
+
+@app.get("/local/budget-settings")
+def budget_settings(request: Request):
+    if not _can_manage_providers(request):
+        return _err("限额配置仅限本机访问", 403)
+    return JSONResponse(USAGE.budget_settings(), headers={"Cache-Control": "no-store"})
+
+
+@app.put("/local/budget-settings")
+def set_budget_settings(req: BudgetSettings, request: Request):
+    if not _can_manage_providers(request):
+        return _err("限额配置仅限本机同源访问", 403)
+    try:
+        USAGE.save_budget(req)
+    except OSError:
+        return _err("限额保存失败", 503)
+    return USAGE.budget_settings()
+
+
+@app.get("/local/model-prices")
+def get_model_prices(request: Request):
+    if not _can_manage_providers(request):
+        return _err("价格配置仅限本机访问", 403)
+    data = model_price_settings()
+    data["used_models"] = list(USAGE.snapshot()["by_model"])
+    return JSONResponse(data, headers={"Cache-Control": "no-store"})
+
+
+@app.put("/local/model-prices")
+def set_model_price(req: ModelPriceSettings, request: Request):
+    if not _can_manage_providers(request):
+        return _err("价格配置仅限本机同源访问", 403)
+    if req.model.endswith(":free"):
+        return _err("免费模型固定按零费用记账", 400, "invalid_request_error")
+    try:
+        USAGE.save_model_price(req)
+    except ValueError:
+        return _err("价格保存失败，请检查币种和价格文件", 400)
+    except OSError:
+        return _err("价格文件不可写", 503)
+    return {"model": req.model}
+
+
+@app.get("/local/colab-health")
+def local_colab_health(request: Request):
+    if not _can_manage_providers(request):
+        return _err("服务检查仅限本机访问", 403)
+    return JSONResponse(colab_health(), headers={"Cache-Control": "no-store"})
+
+
+@app.post("/local/colab-stop")
+def local_colab_stop(request: Request):
+    if not _can_manage_providers(request):
+        return _err("释放运行时仅限本机同源访问", 403)
+    status = COLAB_RUNTIME.stop()
+    if status == "stopped":
+        return {"status": status}
+    code, message = {
+        "unavailable": (503, "未找到 Windows 本机的 Google-Colab/qwen_image_cli.py"),
+        "busy": (409, "正在释放运行时，请等待上一个操作完成"),
+        "timeout": (504, "CLI 执行超时，运行时状态未知，请到 Colab 侧确认"),
+        "failed": (502, "CLI 未确认释放运行时，请在终端运行 stop 查看原因"),
+    }[status]
+    return _err(message, code)
+
+
+@app.post("/v1/images/generations")
+def images_generations(req: ImageGenerationRequest):
+    if not req.prompt.strip() or not req.model.strip():
+        return _err("prompt 和 model 不能为空", 400, "invalid_request_error")
+
+    model = normalize_model(req.model)
+    routed = compat.resolve(model) if compat else None
+    if not routed or routed[2].get("image_generation") is not True:
+        return _err("找不到支持生图的通道或模型", 404, "invalid_request_error")
+    provider, upstream_model, cfg = routed
+    if upstream_model not in (cfg.get("models") or []):
+        return _err("找不到支持生图的通道或模型", 404, "invalid_request_error")
+    if provider in PROVIDER_SWITCHES.disabled():
+        return _err("该生图通道已暂停接单", 503, "provider_disabled")
+
+    # Each image generation is independent and consumes one request slot.
+    try:
+        USAGE.check(new_session=True)
+    except BudgetExceeded as exc:
+        log.warning("额度拦截: %s", exc)
+        return _budget_response(exc)
+
+    body = req.model_dump()
+    body["prompt"] = _make_sanitizer().scrub(req.prompt)
+    observation = RequestObservation(USAGE, f"{provider}/{upstream_model}", False, {})
+    observation.provider = provider
+    observation.scope = "image_generation"
+    status, data = compat.forward_images_generations(body, upstream_model, cfg)
+    try:
+        response = JSONResponse(status_code=status, content=data)
+    except ValueError:
+        response = _err("生图服务返回了无效的 JSON 响应。", 502, "upstream_error")
+    status = response.status_code
+    ok = 200 <= status < 300
+    observation.finish(
+        ok, "" if ok else f"upstream_error:HTTP {status}", status_code=status
+    )
+    return response
+
+
 @app.post("/v1/chat/completions")
 async def chat_completions(req: ChatRequest, request: Request):
     body = req.model_dump()
@@ -2052,6 +2295,8 @@ async def chat_completions(req: ChatRequest, request: Request):
         backend = "vertex"
         api_model = model
         if model.lower().startswith("aistudio/"):
+            if "aistudio" in PROVIDER_SWITCHES.disabled():
+                return _err("该通道已关闭", 503, "provider_disabled")
             backend = "aistudio"
             api_model = model.split("/", 1)[1]
             log.info("AI Studio 原生通道: %s -> %s", model, api_model)
@@ -2059,6 +2304,12 @@ async def chat_completions(req: ChatRequest, request: Request):
         # 通用 OpenAI 兼容通道（DeepSeek / GLM / Grok / OpenAI / Ollama / 中转站）
         routed = compat.resolve(model) if (compat and backend == "vertex") else None
         if routed:
+            if routed[0] in PROVIDER_SWITCHES.disabled():
+                return _err("该通道已关闭", 503, "provider_disabled")
+            if routed[2].get("image_generation") is True:
+                return _err(
+                    "此通道使用 /v1/images/generations", 400, "invalid_request_error"
+                )
             denial = begin()
             if denial is not None:
                 return denial

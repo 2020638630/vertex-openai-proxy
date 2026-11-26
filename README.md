@@ -5,6 +5,9 @@
 
 本地 **OpenAI 兼容网关**：把标准 `/v1/chat/completions` 请求经官方 `google-genai` SDK 转发到 **Vertex AI**（Gemini），让只支持 OpenAI 协议的本地 Agent（如 ZCode）可以直接用 Vertex 额度。
 
+也支持 OpenAI 兼容聊天通道和 [Colab Qwen-Image 生图](#colab-qwen-image-生图)。
+本机看板提供用量统计、模型和价格配置、全局限额，以及 Colab GPU 释放入口。
+
 > **定位**：个人自用项目，围绕「本地可控 + 成本可观测」打磨 —— 密钥不出本机、出站脱敏、
 > 每次调用花了多少可查。欢迎参考和借鉴，但不承诺生产可用性。
 
@@ -205,6 +208,59 @@ curl http://127.0.0.1:4000/v1/models  # 会列出 ollama/qwen2.5:7b 等
 （`prices.json` 里配成 0，`/stats` 会显示 $0）。
 
 实测（qwen2.5:7b，本机 CPU）：非流式 9.9s、流式 3.3s、工具调用 2.1s。
+
+### Colab Qwen-Image 生图
+
+向代理的 `POST /v1/images/generations` 发送 `model` 和 `prompt`。
+模型可写 `qwen-image-2.1` 或 `colab-image/qwen-image-2.1`，后者会出现在 `GET /v1/models`。
+默认生成一张 1024×1024 图片，30 步、随机种子（`seed=-1`），响应为 `b64_json`。
+
+在 `Google-Colab` 目录按以下顺序操作：
+
+1. 首次使用时运行 `python qwen_image_cli.py auth` 完成授权。
+2. 运行 `python qwen_image_cli.py start`，启动默认的 `qwen-img` 运行时。
+3. 在另一个终端运行 `python qwen_image_cli.py tunnel`，保持该窗口打开以转发本机 8000 端口。
+4. 打开 [模型与服务](http://127.0.0.1:4000/model-settings)，检查连通状态，等到「服务就绪」后再提交生图请求。
+
+上游启用鉴权时，在代理的 `.env` 填入 `COLAB_IMAGE_API_KEY`，与上游的 Bearer 密钥一致。
+代理直连本地转发端口，读取超时为 300 秒。无法连接时返回 503，读取超时时返回 502。
+
+启动代理后，在联调脚本所在目录运行：
+
+```powershell
+python test_qwen_image_local.py --url http://127.0.0.1:4000 --prompt "测试通过本地网关生图"
+```
+
+代理在转发前按脱敏配置处理提示词。账本保留模型、耗时和 HTTP 状态，生图按零
+token、零代理费用记账，并计入请求和频率限额。Colab 资源费用由外部服务管理。
+
+### 本机模型与服务管理
+
+从本机打开 [用量看板](http://127.0.0.1:4000/dashboard)，点 **模型与服务** 可查看模型、暂停或恢复兼容通道，
+并检查生图服务的本地转发状态。通道开关保存在 `data/provider-switches.json`，
+立即生效，重启后保留。暂停只影响代理接收的新请求。
+
+Windows 本机存在同级目录 `Google-Colab/qwen_image_cli.py` 时，可在页面点
+**释放 Colab GPU** 并确认。代理会调用现有脚本的 `stop --session qwen-img`，
+即使转发不通也能尝试释放。释放会中断运行中的生图任务。也可以在终端运行
+`python qwen_image_cli.py stop`。仅关闭隧道窗口不会释放远端 GPU。
+首次授权、启动实例和建立转发仍在终端操作。
+模型管理操作仅接受本机同源请求。
+
+同一页面可修改兼容通道的**上游模型列表**和模型发现结果（写入 `providers.json`）。
+通道连接地址、密钥和 Vertex 原生模型目录继续由原配置维护。
+普通兼容通道仍支持带通道前缀的动态模型名。新请求按完整模型 ID 记账，
+短名和带前缀的请求共享价格，历史账本的模型名保留原样。
+
+**模型价格**按每百万 token 填写，支持美元及价目表中配置了汇率的币种。
+通过页面保存后，`prices.json` 更新（配置了 `PRICES_FILE` 时使用该路径），
+看板按新价格重算历史估算，今日全局估算消费和消费限额也立即使用新价格。
+实际扣费以提供商账单为准。生图通道与明确的 `:free` 模型仍按零代理费用记账。
+
+**全局用量限额**支持预警或拦截模式、RPM、每日请求数、总 token、未缓存
+输入 token、美元消费和硬熔断倍率。保存后立即生效，既有账本和准入状态保留。
+页面保存的限额存于 `data/budget-settings.json`，重启时优先于 `.env` 的对应项。
+删除这个本地文件后重启即可恢复 `.env` 管理。
 
 ### usage 字段归一
 
