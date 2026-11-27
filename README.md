@@ -69,7 +69,7 @@ stop_proxy.bat              :: 核验本项目进程身份后停止（端口默�
 | Base URL | `http://127.0.0.1:4000/v1` |
 | API 格式 | Chat Completions |
 | API Key | 设置了 `PROXY_API_KEY` 就填该值。本机使用且未设置时可填占位值 |
-| 模型 | `gemini-4-carbon` / `gemini-4-argon` / `gemini-3.8-flash` / `gemini-2.5-pro` |
+| 模型 | `gemini-4-carbon` / `gemini-4-argon` / `gemini-4-neon` / `gemini-4-hydrogen` / `gemini-3.8-flash` / `gemini-2.5-pro` |
 
 默认只接受本机客户端调用 `/v1/*`，并拒绝未经允许的跨站浏览器来源。看板与
 `/stats` 仅限本机访问。跨站网页版客户端需在 `CORS_ORIGINS` 填写来源，例如
@@ -140,6 +140,11 @@ OPTIONS 预检。同一来源每分钟最多一条。公网网页访问本机还
 本次实测 SDK 为 `google-genai==2.31.0`，未升级依赖；上述基础请求通过，
 不代表已支持官方新版 SDK 的长输出续传等新功能。模型规格见
 [官方说明](https://docs.cloud.google.com/gemini-enterprise-agent-platform/models/gemini/4-carbon)。
+
+2026-11-27 已同步补齐 Gemini 4 全系模型至 `/v1/models` 与 `prices.json`（均为 Vertex Global Standard 美元 / 百万 token，思考 token 计入输出）：
+- `gemini-4-carbon` / `gemini-4-argon`：输入 **$4.00** / 输出 **$20.00** / 缓存命中 **$0.20**
+- `gemini-4-neon`：输入 **$3.00** / 输出 **$15.00** / 缓存命中 **$0.15**
+- `gemini-4-hydrogen`：输入 **$1.50** / 输出 **$7.50** / 缓存命中 **$0.075**
 
 ## 鉴权模式
 
@@ -241,8 +246,10 @@ curl http://127.0.0.1:4000/v1/models  # 会列出 ollama/qwen2.5:7b 等
 
 首次使用时，在同级 `Google-Colab` 目录运行 `python qwen_image_cli.py auth` 完成授权。
 在 Windows 上打开 [生图工作台](http://127.0.0.1:4000/studio)，点击 **一键启动 Colab**。
-页面会显示申请 L4、建立端口 8000 隧道和加载模型的进度，也可展开查看最近日志。
-服务就绪后提交提示词。画廊在当前浏览器的 IndexedDB 内保存最近 50 张图片和参数。
+页面会显示申请 L4（超时 360 秒）、建立端口 8000 隧道和加载模型（超时 420 秒）的进度，也可展开查看最近日志。
+服务就绪后会自动展示 **Colab 剩余点数、实时消耗速率与预估可用时长**，提交提示词即可生图；画廊在当前浏览器的 IndexedDB 内保存最近 50 张图片和参数。
+
+如需临时分享给他人体验生图，可在本机 `/studio` 左侧点击 **生成临时分享链接**（托管同级 `Google-Colab/share_studio.py`）：通过异步排队中转 + 随机 Basic Auth 密码 + HTTP/2 Cloudflare 临时隧道对外仅开放专属中文生图页，与 4000 网关的聊天、看板、配置及 Colab 启停完全隔离，支持设置本次最大生图张数与一键撤销。
 
 也可在终端运行 `python qwen_image_cli.py start`，再运行
 `python qwen_image_cli.py tunnel --port 8000` 保持手动转发。
@@ -592,7 +599,7 @@ npm run build
 构建产物位于 `web/dist/`。之后启动 Python 代理即可访问，不需要运行 Node 服务：
 
 - [用量看板](http://127.0.0.1:4000/dashboard)提供请求、估算费用、Token、缓存、全局水位、会话筛选和 60 秒自动刷新。
-- [生图工作台](http://127.0.0.1:4000/studio)提供 Colab 启停、日志、图片生成和本地画廊。
+- [生图工作台](http://127.0.0.1:4000/studio)提供 Colab 启停、点数与预估时长、日志、临时外网分享、图片生成和本地画廊。
 - [模型与服务](http://127.0.0.1:4000/model-settings)提供兼容通道、模型价格、全局限额和 Vertex 原生模型四个标签页。
 
 缺少构建产物时，用量看板和模型页加载旧版页面，工作台提示执行构建。
