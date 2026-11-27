@@ -77,6 +77,9 @@ stop_proxy.bat              :: 核验本项目进程身份后停止（端口默�
 对端，需设置独立的 `PROXY_API_KEY`，并让客户端发送 `Authorization: Bearer <值>`。
 启用后，聊天、生图与模型列表都要求该凭据。健康探测可用开放的 `GET /healthz`。
 监听非回环地址必须设置 Key，跨不可信网络传输时应由可信入口提供 HTTPS。
+若模型接口因来源未获允许而拒绝请求，`proxy-access` 警告会区分普通请求与
+OPTIONS 预检。同一来源每分钟最多一条。公网网页访问本机还可能受浏览器策略限制，
+本项目尚未验证各浏览器的实际行为。
 
 ### 模型名称校验
 
@@ -178,18 +181,17 @@ OpenAI / 本地 Ollama / 自建中转站。一个实现覆盖全部，配置驱�
 | `openrouter` | `https://openrouter.ai/api/v1` | `OPENROUTER_API_KEY` | 一个 key 多家，有 `:free` |
 | `relay` | 自填 | `RELAY_API_KEY` | 自建中转，空则跳过 |
 
-只填你有 key 的那几个，其余留空 —— `base_url` 或 key 为空的 provider 不会被使用。
+通道缺少 `base_url` 时不参与路由。Key 留空时不发送相应的鉴权头，适用于无鉴权的本地上游。
 
-### 路由规则（混合，先精确后兜底）
+### 路由规则
 
 | 写法 | 结果 |
 | --- | --- |
 | `ollama/qwen2.5:7b` | 前缀命中 → provider=ollama，上游只收 `qwen2.5:7b` |
-| `deepseek-chat` | 前缀未命中 → 查各 provider 的 `models` 列表 → deepseek |
-| `gemini-3.8-flash` | 都没命中 → 走 Vertex Gemini 通道 |
+| `deepseek-flash` | 短名命中 deepseek 的 `models` 列表 → 走兼容通道 |
+| `gemini-3.8-flash` | 已知 Vertex 模型 → 走 Vertex 原生通道 |
 | `relay/任意名字` | 中转站，模型名原样透传 |
-
-`base_url` 为空 = 该 provider 未启用，不会被劫持。
+| `gemini-4-agron` | 未识别的短名 → 本地 404，并提示可能想用的模型 |
 
 ### provider 级代理配置
 
@@ -351,11 +353,16 @@ Windows 本机存在同级目录 `Google-Colab/qwen_image_cli.py` 时，可在�
 
 | 变量 | 默认 | 说明 |
 | --- | --- | --- |
+| `PROXY_HOST` | `127.0.0.1` | 监听地址，监听非回环地址需同时配置代理 Key |
+| `PROXY_API_KEY` | 空 | 设置后 `/v1/*` 要求 Bearer，包括模型列表 |
+| `CORS_ORIGINS` | 空 | 允许跨域访问的 HTTP(S) 来源，逗号分隔 |
+| `VERTEX_EXTRA_MODELS` | 空 | 额外允许的 Vertex 模型短名，逗号分隔 |
+| `UNKNOWN_MODEL_FALLBACK` | 0 | 设为 1 时恢复未知模型转发到 Vertex 的旧行为 |
 | `SANITIZE_ENABLED` | 1 | 脱敏总开关 |
 | `SANITIZE_NETWORK` | 0 | 是否连 IP 一起脱（写代码时建议关） |
 | `SERVER_TOOL_BRIDGE` | 1 | 服务端工具代执行 |
 | `BRIDGE_SEARCH_MODEL` | gemini-2.5-flash | 桥接搜索固定用的快模型 |
-| `RETRY_MAX_ATTEMPTS` | 4 | 429 重试次数（间隔 5/10/20s） |
+| `RETRY_MAX_ATTEMPTS` | 3（示例配置为 4） | 最大尝试次数，含首次请求 |
 | `THINKING_BUDGET` | 空 | 思考预算；2.5-flash 可设 0，2.5-pro 最小 128 |
 
 ## 用量与限额
@@ -461,8 +468,8 @@ Agent 真实负载因前缀更稳定，命中率通常更高。
 兼容通道流式调用按 choice 与工具 index 去重，稳定 ID 作为缺少 index 时的关联依据；
 同一调用的名称或参数分片、重复帧不会重复计数。失败或断连保留中断前已观察到的数量，
 没有可识别 index 或 ID 的片段不推算为新调用；历史漏计记录不回填。
-一个客户端请求中的 429 重试、服务端搜索和桥接生成不会逐笔单独记账，账本和估算花费
-因此不能当作供应商账单核对值。旧版文档中“429 计 2～4 次、搜索桥接计 3 次”的描述不符合实现。
+服务端搜索和桥接生成的已知用量按模型合并到同一行。没有用量报告的重试不会另记一行，
+也不会推算其 token。代理的费用是估算值，实际扣费以供应商账单为准。
 
 Gemini 与 OpenAI 兼容流按**同一次上游调用内的累计快照**合并原始字段：没有 usage 的帧
 不覆盖，缺字段保留前值，明确的 `0` 会覆盖；既不逐帧求和，也不取历史最大值。
@@ -475,8 +482,9 @@ Gemini 合并后再计算包含思考的输出（`candidates + thoughts`，并�
 
 - `usage_present=false` 表示没有拿到上游 usage；`cache_reported=false` 表示缓存未报告，**不能解释为未命中**。
   原有数值列为了旧工具兼容仍可能是 `0`，须结合这些标记判断；明确缓存 `0` 才是上游报告的零值。
-- `usage_complete` 只说明本次成功响应是否具有单次调用所需的已知输入/输出字段，且没有已知的调用覆盖缺口；
-  它不保证缓存字段存在、价格完整或供应商最终计费一致。失败、无效字段、重试、桥接、Claude 适配器边界均标为 `false`。
+- `usage_complete` 表示请求成功、所观察的调用具备所需的输入/输出用量，且无已知覆盖缺口。
+  单次调用或完整覆盖的桥接都可为 `true`。失败、无效用量、重试覆盖缺口与
+  Claude 适配器边界标为 `false`。该标记不代表缓存字段和价格齐全。
 - `single_upstream`：单次调用；`retried_final_only`：发生过重试，只观察最终可取得的调用。
 - `bridge_aggregate`：桥接各轮生成、搜索和代码执行在拿到用量后分别封存，按实际模型合计。
   每个客户端请求仍只写一条账本，失败或断连时保留已观测的用量。单调用缓存指标排除这类记录。
@@ -484,7 +492,9 @@ Gemini 合并后再计算包含思考的输出（`candidates + thoughts`，并�
 - 桥接的 `usage` 保留最终生成的用量，整条链路的已知合计见 `proxy_usage` 和账本。
   `PROXY_USAGE_ENABLED=0` 可隐藏响应扩展字段。实际用量覆盖完整时才标记完整。
   费用按各模型单价估算，桥接计入后可能更早触发日消费限额。搜索 grounding 的额外费用
-  未计入，`tool_use_prompt_token_count` 暂沿用现有 Gemini token 归并逻辑。
+  未计入。Gemini 上报的 `tool_use_prompt_token_count` 单独写入 `observation.usage_extra`，
+  桥接另用 `usage_extra_by_model` 保留各模型已报告的合计。缺字段不覆盖，同一调用的显式零值
+  会覆盖前值。这两个诊断字段不参与计费、限额、缓存统计或客户端 `usage`。
 - `claude_adapter_terminal_only`：保留现有 Claude 适配器的输入/输出口径；只在终态得到用量，
   中断前适配器未提供的 token 无法保留。Claude 原生缓存读取/创建 token 不纳入本轮计费映射，`cache_reported=false`。
 

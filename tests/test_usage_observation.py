@@ -424,17 +424,26 @@ def test_bridge_aggregates_independent_calls_but_returns_final_usage(
             prompt_token_count=10,
             candidates_token_count=4,
             cached_content_token_count=7,
+            tool_use_prompt_token_count=2,
         ),
     )
     final = NS(
         text="answer",
         candidates=[],
-        usage_metadata=NS(prompt_token_count=20, candidates_token_count=5),
+        usage_metadata=NS(
+            prompt_token_count=20,
+            candidates_token_count=5,
+            tool_use_prompt_token_count=3,
+        ),
     )
     monkeypatch.setenv("BRIDGE_SEARCH_MODEL", "gemini-2.5-flash")
     search = NS(
         text="search result",
-        usage_metadata=NS(prompt_token_count=3, candidates_token_count=2),
+        usage_metadata=NS(
+            prompt_token_count=3,
+            candidates_token_count=2,
+            tool_use_prompt_token_count=5,
+        ),
     )
     model = NS(
         generate_content_stream=lambda **kwargs: iter([initial]),
@@ -453,6 +462,13 @@ def test_bridge_aggregates_independent_calls_but_returns_final_usage(
     )
     assert row["observation"]["usage_complete"] is True
     assert row["observation"]["usage_scope"] == "bridge_aggregate"
+    assert row["observation"]["usage_extra"] == {
+        "tool_use_prompt_token_count": 7 * rounds + 3
+    }
+    assert row["observation"]["usage_extra_by_model"] == {
+        row["model"]: {"tool_use_prompt_token_count": 2 * rounds + 3},
+        "gemini-2.5-flash": {"tool_use_prompt_token_count": 5 * rounds},
+    }
     assert row["observation"]["usage_by_model"] == {
         row["model"]: {
             "in": 20 + 10 * rounds,
@@ -471,7 +487,61 @@ def test_bridge_aggregates_independent_calls_but_returns_final_usage(
     assert payload["usage"]["prompt_tokens"] == 20
     assert payload["proxy_usage"]["complete"] is True
     assert payload["proxy_usage"]["calls"] == 1 + 2 * rounds
+    assert "tool_use_prompt_token_count" not in json.dumps(payload)
     assert ledger.stats()["total"]["cache_observation"]["sampled_requests"] == 0
+
+
+@pytest.mark.parametrize(
+    "last, expected", [({}, 7), ({"tool_use_prompt_token_count": 0}, 0)]
+)
+def test_gemini_tool_prompt_diagnostic_uses_latest_valid_snapshot(
+    ledger, monkeypatch, last, expected
+):
+    gemini_stream(
+        monkeypatch,
+        [
+            piece(
+                {
+                    "prompt_token_count": 10,
+                    "candidates_token_count": 4,
+                    "total_token_count": 21,
+                    "cached_content_token_count": 3,
+                    "tool_use_prompt_token_count": 10,
+                    "other_integer_field": 11,
+                }
+            ),
+            piece(NS(tool_use_prompt_token_count=7)),
+            piece(NS(tool_use_prompt_token_count=True)),
+            piece(NS(tool_use_prompt_token_count=-1)),
+            piece(NS(tool_use_prompt_token_count=1.5)),
+            piece(NS(tool_use_prompt_token_count="100")),
+            piece(last),
+        ],
+    )
+    result = post()
+    assert result.status_code == 200
+    [row] = rows(ledger)
+    meta = row["observation"]
+    assert meta["usage_extra"] == {"tool_use_prompt_token_count": expected}
+    assert "usage_extra_by_model" not in meta
+    assert meta["usage_complete"] is True and meta["usage_invalid"] is False
+    assert meta["usage_fields"] == ["cached", "candidate", "in", "total"]
+    assert (row["in"], row["out"], row["cache"]) == (10, 11, 3)
+    assert chunks(result)[-1]["usage"]["completion_tokens"] == 11
+    assert "tool_use_prompt_token_count" not in result.text
+    assert ledger.stats()["total"]["cache_observation"]["sampled_requests"] == 1
+
+
+def test_tool_prompt_diagnostic_absent_when_unreported_or_compat(ledger, monkeypatch):
+    for kind in ("gemini", "compat"):
+        obs = observation.RequestObservation(ledger, kind, False, {})
+        obs.snapshot = UsageSnapshot(kind)
+        count = 5 if kind == "compat" else None
+        obs.snapshot.merge(
+            {"tool_use_prompt_token_count": count, "other_integer_field": 10}
+        )
+        obs.finish(True)
+    assert all("usage_extra" not in row["observation"] for row in rows(ledger))
 
 
 def test_bridge_price_replay_reprice_and_missing_models(ledger, tmp_path, monkeypatch):

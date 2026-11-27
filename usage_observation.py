@@ -198,6 +198,7 @@ class UsageSnapshot:
         self.reported: set[str] = set()
         self.usage_present = False
         self.invalid = False
+        self.tool_use_prompt_tokens: int | None = None
 
     def _store(self, target: str, value: Any) -> None:
         self.reported.add(target)
@@ -235,6 +236,9 @@ class UsageSnapshot:
                     "cached_content_token_count": "cached",
                 },
             )
+            extra = _field(source, "tool_use_prompt_token_count")
+            if type(extra) is int and extra >= 0:
+                self.tool_use_prompt_tokens = extra
         else:
             # Precedence is based on presence, so an explicit zero cannot fall
             # through to a different provider alias.
@@ -351,6 +355,7 @@ class RequestObservation:
         self.bridge_fields: set[str] = set()
         self.bridge_invalid = False
         self.bridge_usage_present = False
+        self.bridge_tool_prompt_tokens: dict[str, int] = {}
         self.start_summary(summary)
 
     def start_summary(self, summary: dict) -> None:
@@ -396,6 +401,11 @@ class RequestObservation:
         )
         for key, value in snapshot.values.items():
             counts[key] += value
+        if snapshot.tool_use_prompt_tokens is not None:
+            self.bridge_tool_prompt_tokens[model] = (
+                self.bridge_tool_prompt_tokens.get(model, 0)
+                + snapshot.tool_use_prompt_tokens
+            )
 
     def note_retry(self) -> None:
         if self.bridge_usage is not None:
@@ -442,6 +452,7 @@ class RequestObservation:
             metadata["session_ref"] = self.session_ref
         if self.signature_cache:
             metadata["signature_cache"] = dict(self.signature_cache)
+        tool_prompt_tokens = self.snapshot.tool_use_prompt_tokens
         if self.bridge_usage is not None:
             v = {
                 key: sum(counts[key] for counts in self.bridge_usage.values())
@@ -456,6 +467,17 @@ class RequestObservation:
                 usage_calls=self.bridge_calls,
                 usage_by_model=self.bridge_usage,
             )
+            tool_prompt_tokens = None
+            if self.bridge_tool_prompt_tokens:
+                tool_prompt_tokens = sum(self.bridge_tool_prompt_tokens.values())
+                metadata["usage_extra_by_model"] = {
+                    model: {"tool_use_prompt_token_count": count}
+                    for model, count in self.bridge_tool_prompt_tokens.items()
+                }
+        if tool_prompt_tokens is not None:
+            metadata["usage_extra"] = {
+                "tool_use_prompt_token_count": tool_prompt_tokens
+            }
         self.ledger.record(
             self.model,
             v["in"],

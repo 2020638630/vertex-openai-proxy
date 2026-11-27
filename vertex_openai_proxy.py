@@ -42,7 +42,6 @@ import httpx
 from fastapi import FastAPI, Request
 from fastapi.exception_handlers import request_validation_exception_handler
 from fastapi.exceptions import RequestValidationError
-from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import HTMLResponse, JSONResponse, StreamingResponse
 from starlette.concurrency import run_in_threadpool
 from google import genai
@@ -50,7 +49,13 @@ from google.genai import types
 from pydantic import BaseModel, ConfigDict, StrictBool
 
 from local_settings import BudgetSettings, ModelListSettings, ModelPriceSettings
-from proxy_access import ProxyAccessMiddleware, configured_origins, validate_bind
+from proxy_access import (
+    ObservedCORSMiddleware,
+    ProxyAccessMiddleware,
+    RejectedOriginLog,
+    configured_origins,
+    validate_bind,
+)
 from provider_control import (
     ColabRuntime,
     ProviderStateError,
@@ -370,11 +375,18 @@ PROXY_API_KEY = os.getenv("PROXY_API_KEY", "").strip()
 
 def _install_access_policy(app: FastAPI, key: str, origins_value: str) -> None:
     origins = configured_origins(origins_value, key)
-    app.add_middleware(ProxyAccessMiddleware, key=key, origins=origins)
+    rejected_origins = RejectedOriginLog()
+    app.add_middleware(
+        ProxyAccessMiddleware,
+        key=key,
+        origins=origins,
+        rejected_origins=rejected_origins,
+    )
     if origins:
         # Outermost so allowed preflights bypass bearer auth and errors keep CORS headers.
         app.add_middleware(
-            CORSMiddleware,
+            ObservedCORSMiddleware,
+            rejected_origins=rejected_origins,
             allow_origins=origins,
             allow_methods=["GET", "POST"],
             allow_headers=["*"],

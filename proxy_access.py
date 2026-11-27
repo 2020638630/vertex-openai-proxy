@@ -1,15 +1,25 @@
 """Browser and bearer access rules for the OpenAI-facing routes."""
 
+from collections import OrderedDict
 from hmac import compare_digest
+import logging
+from threading import Lock
+from time import monotonic
 from urllib.parse import urlsplit
 import re
 
 from starlette.datastructures import Headers
+from starlette.middleware.cors import CORSMiddleware
 from starlette.responses import JSONResponse
 from starlette._utils import get_route_path
 
 LOOPBACK_PEERS = frozenset(("127.0.0.1", "::1"))
 LOOPBACK_HOSTS = LOOPBACK_PEERS | {"localhost"}
+log = logging.getLogger("proxy-access")
+_LOG_ORIGIN = re.compile(
+    r"[a-z][a-z0-9+.-]*://(?:[a-z0-9_.:-]+|\[[0-9a-f:.]+\](?::[0-9]+)?)?",
+    re.I | re.ASCII,
+)
 
 
 def normalize_origin(value: str) -> str:
@@ -51,15 +61,71 @@ def validate_bind(host: str, key: str) -> None:
         raise ValueError("非本机监听必须先设置 PROXY_API_KEY")
 
 
+def _is_model_api(scope) -> bool:
+    path = get_route_path(scope) if scope["type"] == "http" else ""
+    return path == "/v1" or path.startswith("/v1/")
+
+
+def _is_preflight(scope, headers: Headers) -> bool:
+    return scope["method"] == "OPTIONS" and "access-control-request-method" in headers
+
+
+class RejectedOriginLog:
+    """Share a bounded, per-origin cooldown across access and CORS checks."""
+
+    def __init__(self, capacity: int = 256):
+        self.capacity = capacity
+        self.recent: OrderedDict[str, float] = OrderedDict()
+        self.lock = Lock()
+
+    def warn(self, origin: str, *, preflight: bool) -> None:
+        label = "".join(char for char in origin[:200] if char.isprintable()).lower()
+        if label != "null" and not _LOG_ORIGIN.fullmatch(label):
+            label = "<无效来源>"
+        with self.lock:
+            now = monotonic()
+            while self.recent and next(iter(self.recent.values())) <= now - 60:
+                self.recent.popitem(last=False)
+            # Do not evict a live entry: rotating origins must not defeat the cooldown.
+            if label in self.recent or len(self.recent) >= self.capacity:
+                return
+            self.recent[label] = now
+        log.warning(
+            "Origin 未获允许（%s）origin=%r。如信任该来源，请检查 CORS_ORIGINS。",
+            "OPTIONS 预检" if preflight else "普通请求",
+            label,
+        )
+
+
+class ObservedCORSMiddleware(CORSMiddleware):
+    def __init__(self, app, *, rejected_origins: RejectedOriginLog, **kwargs):
+        super().__init__(app, **kwargs)
+        self.rejected_origins = rejected_origins
+
+    async def __call__(self, scope, receive, send):
+        if _is_model_api(scope):
+            headers = Headers(scope=scope)
+            origin = headers.get("origin")
+            if (
+                origin is not None
+                and _is_preflight(scope, headers)
+                and not self.is_allowed_origin(origin)
+            ):
+                self.rejected_origins.warn(origin, preflight=True)
+        await super().__call__(scope, receive, send)
+
+
 class ProxyAccessMiddleware:
-    def __init__(self, app, *, key: str, origins: list[str]):
+    def __init__(
+        self, app, *, key: str, origins: list[str], rejected_origins: RejectedOriginLog
+    ):
         self.app = app
         self.key = key.encode("utf-8")
         self.origins = frozenset(origins)
+        self.rejected_origins = rejected_origins
 
     async def __call__(self, scope, receive, send):
-        path = get_route_path(scope) if scope["type"] == "http" else ""
-        if path == "/v1" or path.startswith("/v1/"):
+        if _is_model_api(scope):
             rejection = self.rejection(scope)
             if rejection is not None:
                 await rejection(scope, receive, send)
@@ -91,6 +157,9 @@ class ProxyAccessMiddleware:
                 or origin in self.origins
                 or ("*" in self.origins and origin != "null")
             ):
+                self.rejected_origins.warn(
+                    origin, preflight=_is_preflight(scope, headers)
+                )
                 return self.error(403, "浏览器来源未获允许，请检查 CORS_ORIGINS。")
         if self.key:
             scheme, _, token = headers.get("authorization", "").partition(" ")

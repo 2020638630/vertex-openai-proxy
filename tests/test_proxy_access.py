@@ -2,7 +2,8 @@ from fastapi import FastAPI
 import pytest
 
 from conftest import local_test_client
-from proxy_access import configured_origins, validate_bind
+import proxy_access
+from proxy_access import RejectedOriginLog, configured_origins, validate_bind
 import vertex_openai_proxy as vp
 
 
@@ -85,3 +86,54 @@ def test_access_configuration_checks():
     with pytest.raises(ValueError, match="PROXY_API_KEY"):
         validate_bind("0.0.0.0", "")
     validate_bind("0.0.0.0", "key")
+
+
+@pytest.mark.parametrize(
+    "origins, preflight_status", [("", 403), ("https://allowed.invalid", 400)]
+)
+def test_origin_rejection_logs_preflight_and_shares_cooldown(
+    monkeypatch, caplog, origins, preflight_status
+):
+    app = FastAPI()
+    vp._install_access_policy(app, "", origins)
+    client = local_test_client(app)
+    now = 100.0
+    monkeypatch.setattr(proxy_access, "monotonic", lambda: now)
+    headers = {"Origin": "https://other.invalid"}
+    with caplog.at_level("WARNING", logger="proxy-access"):
+        assert (
+            client.options(
+                "/v1/chat/completions",
+                headers={**headers, "Access-Control-Request-Method": "POST"},
+            ).status_code
+            == preflight_status
+        )
+        assert client.get("/v1/models", headers=headers).status_code == 403
+        now += 59
+        assert client.get("/v1/models", headers=headers).status_code == 403
+        now += 1
+        assert client.get("/v1/models", headers=headers).status_code == 403
+
+    messages = [r.getMessage() for r in caplog.records if r.name == "proxy-access"]
+    assert len(messages) == 2
+    assert "OPTIONS 预检" in messages[0]
+    assert "普通请求" in messages[1]
+    assert all("https://other.invalid" in s and "CORS_ORIGINS" in s for s in messages)
+
+
+def test_origin_logging_sanitizes_values_and_bounds_state(monkeypatch, caplog):
+    monkeypatch.setattr(proxy_access, "monotonic", lambda: 100.0)
+    rejected = RejectedOriginLog(capacity=3)
+    with caplog.at_level("WARNING", logger="proxy-access"):
+        rejected.warn("https://other.\r\ninvalid", preflight=False)
+        rejected.warn("https://user:password@other.invalid/private", preflight=False)
+        rejected.warn("https://" + "x" * 250, preflight=False)
+        for i in range(20):
+            rejected.warn(f"https://rotating-{i}.invalid", preflight=False)
+        rejected.warn("https://other.invalid", preflight=False)
+    messages = [r.getMessage() for r in caplog.records if r.name == "proxy-access"]
+    assert len(rejected.recent) == len(messages) == 3
+    assert "https://other.invalid" in messages[0]
+    assert "无效来源" in messages[1] and "password" not in messages[1]
+    assert "x" * 192 in messages[2] and "x" * 193 not in messages[2]
+    assert all("\r" not in line and "\n" not in line for line in messages)
