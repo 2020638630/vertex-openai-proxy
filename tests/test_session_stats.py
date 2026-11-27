@@ -7,7 +7,7 @@ import builtins
 from datetime import date, timedelta
 
 import pytest
-from fastapi.testclient import TestClient
+from conftest import local_test_client as TestClient
 
 import openai_compat as compat
 import usage as usage_module

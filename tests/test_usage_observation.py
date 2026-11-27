@@ -9,12 +9,13 @@ from types import SimpleNamespace as NS
 
 import anyio
 import pytest
-from fastapi.testclient import TestClient
+from conftest import local_test_client as TestClient
 from google.genai import types
 
 import openai_compat as compat
 import usage_observation as observation
 import vertex_openai_proxy as vp
+from local_settings import ModelPriceSettings
 from usage import Usage
 from usage_observation import UsageSnapshot, request_summary
 
@@ -406,8 +407,9 @@ def test_independent_requests_do_not_share_snapshots(ledger, monkeypatch):
 
 
 @pytest.mark.parametrize("stream", [False, True])
-def test_bridge_usage_boundary_does_not_merge_independent_calls(
-    ledger, monkeypatch, stream
+@pytest.mark.parametrize("rounds", [1, 2])
+def test_bridge_aggregates_independent_calls_but_returns_final_usage(
+    ledger, monkeypatch, stream, rounds
 ):
     monkeypatch.setenv("SERVER_TOOL_BRIDGE", "1")
     call = types.Part(
@@ -429,29 +431,79 @@ def test_bridge_usage_boundary_does_not_merge_independent_calls(
         candidates=[],
         usage_metadata=NS(prompt_token_count=20, candidates_token_count=5),
     )
-    monkeypatch.setattr(vp, "run_server_tool", lambda *args: "search result")
+    monkeypatch.setenv("BRIDGE_SEARCH_MODEL", "gemini-2.5-flash")
+    search = NS(
+        text="search result",
+        usage_metadata=NS(prompt_token_count=3, candidates_token_count=2),
+    )
     model = NS(
         generate_content_stream=lambda **kwargs: iter([initial]),
         generate_content=lambda **kwargs: next(responses),
     )
-    responses = iter([initial, final]) if not stream else iter([final])
+    tail = [search, initial] * (rounds - 1) + [search, final]
+    responses = iter(tail if stream else [initial, *tail])
     monkeypatch.setattr(vp, "get_client", lambda: NS(models=model))
     result = post(stream=stream)
     assert result.status_code == 200
     [row] = rows(ledger)
-    assert row["observation"]["usage_complete"] is False
-    if stream:
-        assert (row["in"], row["out"], row["cache"]) == (10, 4, 7)
-        assert row["observation"]["usage_scope"] == "bridge_initial_only"
-        assert chunks(result)[-1]["proxy_usage"] == {
-            "complete": False,
-            "scope": "bridge_initial_only",
-        }
-    else:
-        assert (row["in"], row["out"], row["cache"]) == (20, 5, 0)
-        assert row["observation"]["cache_reported"] is False
-        assert row["observation"]["usage_scope"] == "bridge_last_observed_only"
-        assert result.json()["proxy_usage"]["complete"] is False
+    assert (row["in"], row["out"], row["cache"]) == (
+        20 + 13 * rounds,
+        5 + 6 * rounds,
+        7 * rounds,
+    )
+    assert row["observation"]["usage_complete"] is True
+    assert row["observation"]["usage_scope"] == "bridge_aggregate"
+    assert row["observation"]["usage_by_model"] == {
+        row["model"]: {
+            "in": 20 + 10 * rounds,
+            "out": 5 + 4 * rounds,
+            "cached": 7 * rounds,
+            "thoughts": 0,
+        },
+        "gemini-2.5-flash": {
+            "in": 3 * rounds,
+            "out": 2 * rounds,
+            "cached": 0,
+            "thoughts": 0,
+        },
+    }
+    payload = chunks(result)[-1] if stream else result.json()
+    assert payload["usage"]["prompt_tokens"] == 20
+    assert payload["proxy_usage"]["complete"] is True
+    assert payload["proxy_usage"]["calls"] == 1 + 2 * rounds
+    assert ledger.stats()["total"]["cache_observation"]["sampled_requests"] == 0
+
+
+def test_bridge_price_replay_reprice_and_missing_models(ledger, tmp_path, monkeypatch):
+    path = tmp_path / "prices.json"
+    path.write_text(
+        json.dumps({"primary": {"in": 10, "out": 20}, "search": {"in": 1, "out": 2}}),
+        encoding="utf-8",
+    )
+    monkeypatch.setenv("PRICES_FILE", str(path))
+    obs = observation.RequestObservation(ledger, "primary", False, {})
+    obs.snapshot.merge(NS(prompt_token_count=1_000_000, candidates_token_count=0))
+    obs.begin_bridge()
+    search = UsageSnapshot()
+    search.merge(NS(prompt_token_count=1_000_000, candidates_token_count=1_000_000))
+    obs.record_bridge_call("search", search)
+    obs.record_bridge_call("unpriced-tool", search)
+    obs.finish(True)
+    [row] = rows(ledger)
+    assert row["observation"]["missing_prices"] == ["unpriced-tool"]
+    assert ledger.snapshot()["requests"] == 1
+    assert ledger.snapshot()["cost"] == ledger.stats()["today"]["cost"] == 13.0
+    assert ledger.stats()["missing_prices"] == ["unpriced-tool"]
+    ledger.save_model_price(
+        ModelPriceSettings(model="unrelated", currency="USD", input=100, output=200)
+    )
+    assert ledger.snapshot()["cost"] == 13.0
+    assert Usage(ledger.dir).snapshot()["cost"] == 13.0
+    ledger.save_model_price(
+        ModelPriceSettings(model="unpriced-tool", currency="USD", input=1, output=0)
+    )
+    assert ledger.stats()["missing_prices"] == []
+    assert ledger.snapshot()["cost"] == ledger.stats()["today"]["cost"] == 14.0
 
 
 @pytest.mark.parametrize("provider", ["gemini", "compat"])
@@ -697,7 +749,7 @@ def test_nonstream_bridge_failure_preserves_last_observed_usage(ledger, monkeypa
     assert (row["in"], row["out"], row["cache"]) == (100, 10, 60)
     assert row["ok"] is False
     assert row["observation"]["usage_complete"] is False
-    assert row["observation"]["usage_scope"] == "bridge_last_observed_only"
+    assert row["observation"]["usage_scope"] == "bridge_aggregate"
 
 
 @pytest.mark.parametrize("stream", [False, True])

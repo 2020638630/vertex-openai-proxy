@@ -177,6 +177,41 @@ def cost_of(
     )
 
 
+def billed_tokens(record: dict) -> dict:
+    """Read bridge model totals, or the historical single-model ledger format."""
+    observation = record.get("observation")
+    if isinstance(observation, dict):
+        scope = observation.get("usage_scope")
+        if scope == "image_generation":
+            return {}
+        detail = observation.get("usage_by_model")
+        if scope == "bridge_aggregate" and isinstance(detail, dict):
+            return detail
+    return {
+        str(record.get("model") or "?"): {
+            "in": int(record.get("in") or 0),
+            "out": int(record.get("out") or 0),
+            "cached": int(record.get("cache") or 0),
+        }
+    }
+
+
+def estimate_cost(
+    groups: dict, prices: dict, discount: float
+) -> tuple[float, set[str]]:
+    total = 0.0
+    missing = set()
+    for model, counts in groups.items():
+        cost = cost_of(
+            prices, model, counts["in"], counts["out"], counts["cached"], discount
+        )
+        if cost is None:
+            missing.add(model)
+        else:
+            total += cost
+    return total, missing
+
+
 def _seconds_to_midnight() -> int:
     now = datetime.now()
     tomorrow = datetime.combine(now.date() + timedelta(days=1), datetime.min.time())
@@ -278,18 +313,7 @@ class Usage:
             write_json_atomic(path, raw)
             _PRICE_CACHE["mtime"] = None
             prices, discount = _prices_cached(), cache_discount()
-            self.cost = sum(
-                cost_of(
-                    prices,
-                    model,
-                    counts["in"],
-                    counts["out"],
-                    counts["cache"],
-                    discount,
-                )
-                or 0.0
-                for model, counts in self._model_tokens.items()
-            )
+            self.cost, _ = estimate_cost(self._model_tokens, prices, discount)
 
     # ---------------------------------------------------------------- 内部
     def _reset(self) -> None:
@@ -343,7 +367,9 @@ class Usage:
         except Exception as exc:  # 心跳失败不能影响服务
             log.warning("写心跳失败: %s", exc)
 
-    def _apply(self, rec: Dict[str, Any]) -> None:
+    def _apply(self, rec: Dict[str, Any]) -> set[str]:
+        groups = billed_tokens(rec)
+        cost, missing = estimate_cost(groups, _prices_cached(), cache_discount())
         self.requests += 1
         if not rec.get("ok", True):
             self.fail += 1
@@ -353,22 +379,13 @@ class Usage:
         self.tokens_cached += cached
         model = str(rec.get("model") or "?")
         self.by_model[model] += 1
-        counts = self._model_tokens.setdefault(model, Counter())
-        counts["in"] += max(0, tin)
-        counts["out"] += tout
-        counts["cache"] += max(0, min(tin, cached))
-        # 当日花费也要增量累计：限额按钱算，check() 不能每次都重算整个账本
-        self.cost += (
-            cost_of(
-                _prices_cached(),
-                model,
-                tin,
-                tout,
-                cached,
-                cache_discount(),
-            )
-            or 0.0
-        )
+        for billed_model, tokens in groups.items():
+            counts = self._model_tokens.setdefault(billed_model, Counter())
+            counts["in"] += max(0, tokens["in"])
+            counts["out"] += tokens["out"]
+            counts["cached"] += max(0, min(tokens["in"], tokens["cached"]))
+        self.cost += cost
+        return missing
 
     def _cleanup(self) -> None:
         now = time.time()
@@ -422,7 +439,13 @@ class Usage:
             rec["observation"] = observation
         with self._lock:
             self._ensure_day()
-            self._apply(rec)
+            missing = self._apply(rec)
+            if (
+                missing
+                and observation
+                and observation.get("usage_scope") == "bridge_aggregate"
+            ):
+                rec["observation"] = {**observation, "missing_prices": sorted(missing)}
             try:
                 os.makedirs(self.dir, exist_ok=True)
                 with open(self._path(), "a", encoding="utf-8") as f:
@@ -625,19 +648,13 @@ class Usage:
                         raise ValueError("invalid ledger count")
                     model = str(record.get("model") or "?")
                     observation = record.get("observation")
-                    is_image = (
-                        isinstance(observation, dict)
-                        and observation.get("usage_scope") == "image_generation"
+                    cost, missing = estimate_cost(
+                        billed_tokens(record), prices, discount
                     )
-                    cost = (
-                        0.0
-                        if is_image
-                        else cost_of(prices, model, *counts[:2], counts[2], discount)
-                    )
-                except (ValueError, TypeError, OverflowError):
+                except (ValueError, TypeError, OverflowError, KeyError):
                     out["skipped_records"] += 1
                     continue
-                all_records.add(record, cost)
+                all_records.add(record, cost, missing)
                 ref = session_reference(record)
                 if ref is None:
                     out["unattributed_requests"] += 1
@@ -665,7 +682,7 @@ class Usage:
                 )
                 if not matches:
                     continue
-                selected.add(record, cost)
+                selected.add(record, cost, missing)
                 if not record.get("ok", True) and len(out["errors"]) < 10:
                     when = record_time(record, day)
                     status_code = (

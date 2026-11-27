@@ -26,7 +26,14 @@ class CacheMetrics:
         observation = record.get("observation")
         if not isinstance(observation, dict):
             observation = {}
-        if observation.get("usage_scope") == "image_generation":
+        signature = observation.get("signature_cache")
+        if isinstance(signature, dict):
+            self.signature_requests += 1
+            for key in SIGNATURE_EVENTS:
+                value = signature.get(key)
+                if _count(value):
+                    self.signature[key] += value
+        if observation.get("usage_scope") in ("image_generation", "bridge_aggregate"):
             return
         reported = observation.get("cache_reported")
         cached = record.get("cache")
@@ -63,14 +70,6 @@ class CacheMetrics:
             self.sampled_requests += 1
             self.input_tokens += tin
             self.cached_tokens += cached
-
-        signature = observation.get("signature_cache")
-        if isinstance(signature, dict):
-            self.signature_requests += 1
-            for key in SIGNATURE_EVENTS:
-                value = signature.get(key)
-                if _count(value):
-                    self.signature[key] += value
 
     def merge(self, other: CacheMetrics) -> None:
         self.states.update(other.states)

@@ -6,7 +6,7 @@ from __future__ import annotations
 import types as pytypes
 
 import pytest
-from fastapi.testclient import TestClient
+from conftest import local_test_client as TestClient
 
 import openai_compat as compat
 import vertex_openai_proxy as vp

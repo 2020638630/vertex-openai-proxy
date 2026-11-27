@@ -3,6 +3,7 @@ import sys
 import tempfile
 
 import pytest
+from fastapi.testclient import TestClient
 
 # 测试不打真实网络、不写生产日志、不污染真实用量账本
 # （必须在 import 代理模块之前设置）
@@ -12,6 +13,8 @@ os.environ["ENV_FILE"] = os.path.join(
 )
 os.environ["LOG_TO_FILE"] = "0"
 os.environ["PREFLIGHT"] = "0"
+os.environ["PROXY_API_KEY"] = ""
+os.environ["CORS_ORIGINS"] = ""
 os.environ["USAGE_DIR"] = tempfile.mkdtemp(prefix="proxy-usage-test-")
 os.environ["SIG_CACHE_FILE"] = os.path.join(
     tempfile.mkdtemp(prefix="proxy-sig-test-"), "sig.jsonl"
@@ -19,6 +22,17 @@ os.environ["SIG_CACHE_FILE"] = os.path.join(
 
 # 让 tests/ 能 import 到项目根目录下的代理模块
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
+
+
+def local_test_client(app, base_url="http://127.0.0.1:4000", *, peer="127.0.0.1"):
+    """Use a realistic socket peer and Host with Starlette's in-memory transport."""
+
+    async def transport(scope, receive, send):
+        if scope["type"] == "http":
+            scope = {**scope, "client": (peer, 52000)}
+        await app(scope, receive, send)
+
+    return TestClient(transport, base_url=base_url)
 
 
 @pytest.fixture(autouse=True)

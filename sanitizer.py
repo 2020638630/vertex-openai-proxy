@@ -20,7 +20,7 @@ from typing import Dict, List, Optional, Tuple
 _PH_BODY = r"\[\[\s*([A-Za-z]+)\s*_\s*(\d+)\s*\]\]"
 PLACEHOLDER_RE = re.compile(_PH_BODY, re.I)
 # 判断流式尾部是否还有半个占位符
-OPEN_RE = re.compile(r"\[\[[A-Z_0-9]*$")
+OPEN_RE = re.compile(r"\[\[\s*(?:[A-Za-z]+\s*(?:_\s*(?:\d+\s*\]?)?)?)?\Z")
 
 
 def _luhn_ok(digits: str) -> bool:

@@ -44,7 +44,7 @@ class StatsBucket:
         self.missing_prices: set[str] = set()
         self.cache = CacheMetrics()
 
-    def add(self, record: dict, cost: float | None) -> None:
+    def add(self, record: dict, cost: float, missing_prices: set[str]) -> None:
         self.requests += 1
         self.fail += int(not record.get("ok", True))
         self.tin += int(record.get("in") or 0)
@@ -53,10 +53,8 @@ class StatsBucket:
         self.tools += int(record.get("tools") or 0)
         model = str(record.get("model") or "?")
         self.by_model[model] += 1
-        if cost is None:
-            self.missing_prices.add(model)
-        else:
-            self.cost += cost
+        self.missing_prices.update(missing_prices)
+        self.cost += cost
         self.cache.add(record)
 
     def merge(self, other: StatsBucket) -> None:

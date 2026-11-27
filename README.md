@@ -68,8 +68,15 @@ stop_proxy.bat              :: 核验本项目进程身份后停止（端口默�
 | --- | --- |
 | Base URL | `http://127.0.0.1:4000/v1` |
 | API 格式 | Chat Completions |
-| API Key | 随便填（如 `sk-vertex-local`，本代理不校验） |
+| API Key | 设置了 `PROXY_API_KEY` 就填该值。本机使用且未设置时可填占位值 |
 | 模型 | `gemini-4-carbon` / `gemini-4-argon` / `gemini-3.8-flash` / `gemini-2.5-pro` |
+
+默认只接受本机客户端调用 `/v1/*`，并拒绝未经允许的跨站浏览器来源。看板与
+`/stats` 仅限本机访问。跨站网页版客户端需在 `CORS_ORIGINS` 填写来源，例如
+`http://localhost:3000`。使用 Docker、WSL 或局域网转发时，若代理看到的是非回环
+对端，需设置独立的 `PROXY_API_KEY`，并让客户端发送 `Authorization: Bearer <值>`。
+启用后，聊天、生图与模型列表都要求该凭据。健康探测可用开放的 `GET /healthz`。
+监听非回环地址必须设置 Key，跨不可信网络传输时应由可信入口提供 HTTPS。
 
 ### DeepSeek-V4.1-Flash（Vertex MaaS）
 
@@ -315,7 +322,9 @@ Windows 本机存在同级目录 `Google-Colab/qwen_image_cli.py` 时，可在�
 - **工具调用**：`tools` / `tool_choice` 双向映射，支持并行调用；`thought_signature` 按 `tool_call_id` 缓存并在回传时还原（3.8-flash / 4-argon 强制要求）
 - **服务端工具代执行**：模型调用 `Google:web_search` 时由网关内部用 `google_search` 执行并把结果回灌，客户端无感知（`SERVER_TOOL_BRIDGE=1`）
 - **图片输入**：`image_url` / `input_image` / `image` 三种块写法都认；`data:` base64、**本地路径**、`file://`、`http(s)` 均可。本地路径由代理读成字节再传（Vertex 不认本地路径），单图上限 20 MB
-- **出站脱敏**：密钥/令牌/私钥、连接串口令、邮箱、手机号、身份证、银行卡（Luhn 校验）→ 占位符，响应自动还原（`sanitize.py`）
+- **出站脱敏**（`sanitizer.py`）：按规则检测密钥、令牌、私钥、连接串口令、邮箱、手机号、
+  身份证、通过 Luhn 校验的银行卡。聊天扫描消息文本和消息里的工具调用参数，生图扫描提示词。
+  工具定义、图片内容、姓名、地址和依赖业务上下文的隐私不在规则保障范围内。
 - **流式**：SSE 逐帧输出，占位符跨 chunk 也能还原
 - **健壮性**：429/5xx 指数退避重试；硬错误以 HTTP 502 + JSON 返回；模型名归一化与别名改写
 
@@ -454,9 +463,13 @@ Gemini 合并后再计算包含思考的输出（`candidates + thoughts`，并�
 - `usage_complete` 只说明本次成功响应是否具有单次调用所需的已知输入/输出字段，且没有已知的调用覆盖缺口；
   它不保证缓存字段存在、价格完整或供应商最终计费一致。失败、无效字段、重试、桥接、Claude 适配器边界均标为 `false`。
 - `single_upstream`：单次调用；`retried_final_only`：发生过重试，只观察最终可取得的调用。
-- `bridge_last_observed_only`：非流式桥接仅保留最后一次**已观察到响应**的生成调用，后续调用失败时保留该已知快照。
-  `bridge_initial_only`：流式桥接仅保留初始流的快照；后续生成、搜索/执行工具用量未计入。不同调用的缓存与 token 不合并。
-  桥接响应额外返回 `proxy_usage` 的 `complete=false` 与相同 `scope`，不能把响应 usage 当成整条链路的完整用量。
+- `bridge_aggregate`：桥接各轮生成、搜索和代码执行在拿到用量后分别封存，按实际模型合计。
+  每个客户端请求仍只写一条账本，失败或断连时保留已观测的用量。单调用缓存指标排除这类记录。
+  旧账本的 `bridge_last_observed_only` 和 `bridge_initial_only` 仍分别表示只观察到最后一次生成和初始流。
+- 桥接的 `usage` 保留最终生成的用量，整条链路的已知合计见 `proxy_usage` 和账本。
+  `PROXY_USAGE_ENABLED=0` 可隐藏响应扩展字段。实际用量覆盖完整时才标记完整。
+  费用按各模型单价估算，桥接计入后可能更早触发日消费限额。搜索 grounding 的额外费用
+  未计入，`tool_use_prompt_token_count` 暂沿用现有 Gemini token 归并逻辑。
 - `claude_adapter_terminal_only`：保留现有 Claude 适配器的输入/输出口径；只在终态得到用量，
   中断前适配器未提供的 token 无法保留。Claude 原生缓存读取/创建 token 不纳入本轮计费映射，`cache_reported=false`。
 

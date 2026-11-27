@@ -23,7 +23,7 @@ import json
 import types as pytypes
 
 import pytest
-from fastapi.testclient import TestClient
+from conftest import local_test_client as TestClient
 
 import vertex_openai_proxy as vp
 from sanitizer import Sanitizer, StreamRestorer
@@ -162,6 +162,18 @@ def test_sanitize_roundtrip():
     assert "hunter2" not in masked
     assert "[[SECRET_1]]" in masked
     assert s.restore(masked) == raw
+
+
+def test_stream_restorer_handles_every_split_in_spaced_lowercase_placeholder():
+    text = "prefix [[ email _ 1 ]] suffix"
+    for cut in range(len(text) + 1):
+        sanitizer = Sanitizer()
+        sanitizer.map["EMAIL_1"] = "someone@example.com"
+        restorer = StreamRestorer(sanitizer)
+        assert (
+            restorer.feed(text[:cut]) + restorer.feed(text[cut:]) + restorer.flush()
+            == "prefix someone@example.com suffix"
+        )
 
 
 def test_stream_restorer_handles_split_placeholder():

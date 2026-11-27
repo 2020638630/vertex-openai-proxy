@@ -344,6 +344,13 @@ class RequestObservation:
             else None
         )
         self.signature_cache: dict[str, int] = {}
+        self.bridge_usage: dict[str, dict[str, int]] | None = None
+        self.bridge_calls = 0
+        self.bridge_complete = True
+        self.bridge_reported: set[str] = set()
+        self.bridge_fields: set[str] = set()
+        self.bridge_invalid = False
+        self.bridge_usage_present = False
         self.start_summary(summary)
 
     def start_summary(self, summary: dict) -> None:
@@ -366,6 +373,45 @@ class RequestObservation:
         if not self.done and event in SIGNATURE_EVENTS and count > 0:
             self.observe_signatures()
             self.signature_cache[event] = self.signature_cache.get(event, 0) + count
+
+    def begin_bridge(self) -> None:
+        if self.bridge_usage is not None:
+            return
+        self.bridge_complete = self.scope == "single_upstream"
+        self.scope = "bridge_aggregate"
+        self.bridge_usage = {}
+        self.record_bridge_call(self.model, self.snapshot)
+
+    def record_bridge_call(self, model: str, snapshot: UsageSnapshot) -> None:
+        if self.bridge_usage is None or self.done:
+            return
+        self.bridge_calls += 1
+        self.bridge_complete &= snapshot.complete
+        self.bridge_reported.update(snapshot.reported)
+        self.bridge_fields.update(snapshot.raw)
+        self.bridge_invalid |= snapshot.invalid
+        self.bridge_usage_present |= snapshot.usage_present
+        counts = self.bridge_usage.setdefault(
+            model, dict.fromkeys(("in", "out", "cached", "thoughts"), 0)
+        )
+        for key, value in snapshot.values.items():
+            counts[key] += value
+
+    def note_retry(self) -> None:
+        if self.bridge_usage is not None:
+            self.bridge_complete = False
+        elif self.scope == "single_upstream":
+            self.scope = "retried_final_only"
+
+    def proxy_usage(self) -> dict:
+        if self.bridge_usage is None:
+            return {"complete": False, "scope": self.scope}
+        return {
+            "complete": self.bridge_complete,
+            "scope": self.scope,
+            "calls": self.bridge_calls,
+            "by_model": self.bridge_usage,
+        }
 
     def finish(
         self, ok: bool, error: str = "", *, status_code: int | None = None
@@ -396,6 +442,20 @@ class RequestObservation:
             metadata["session_ref"] = self.session_ref
         if self.signature_cache:
             metadata["signature_cache"] = dict(self.signature_cache)
+        if self.bridge_usage is not None:
+            v = {
+                key: sum(counts[key] for counts in self.bridge_usage.values())
+                for key in v
+            }
+            metadata.update(
+                usage_present=self.bridge_usage_present,
+                cache_reported="cached" in self.bridge_reported,
+                usage_fields=sorted(self.bridge_fields),
+                usage_invalid=self.bridge_invalid,
+                usage_complete=self.bridge_complete and ok,
+                usage_calls=self.bridge_calls,
+                usage_by_model=self.bridge_usage,
+            )
         self.ledger.record(
             self.model,
             v["in"],

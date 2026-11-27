@@ -49,6 +49,7 @@ from google.genai import types
 from pydantic import BaseModel, ConfigDict, StrictBool
 
 from local_settings import BudgetSettings, ModelListSettings, ModelPriceSettings
+from proxy_access import ProxyAccessMiddleware, configured_origins, validate_bind
 from provider_control import (
     ColabRuntime,
     ProviderStateError,
@@ -352,12 +353,23 @@ PROVIDER_SWITCHES = ProviderSwitches(
 COLAB_RUNTIME = ColabRuntime(
     Path(__file__).resolve().parents[1] / "Google-Colab" / "qwen_image_cli.py"
 )
-app.add_middleware(
-    CORSMiddleware,
-    allow_origins=["*"],
-    allow_methods=["*"],
-    allow_headers=["*"],
-)
+PROXY_API_KEY = os.getenv("PROXY_API_KEY", "").strip()
+
+
+def _install_access_policy(app: FastAPI, key: str, origins_value: str) -> None:
+    origins = configured_origins(origins_value, key)
+    app.add_middleware(ProxyAccessMiddleware, key=key, origins=origins)
+    if origins:
+        # Outermost so allowed preflights bypass bearer auth and errors keep CORS headers.
+        app.add_middleware(
+            CORSMiddleware,
+            allow_origins=origins,
+            allow_methods=["GET", "POST"],
+            allow_headers=["*"],
+        )
+
+
+_install_access_policy(app, PROXY_API_KEY, os.getenv("CORS_ORIGINS", ""))
 
 
 # --------------------------------------------------------------------------
@@ -1158,7 +1170,13 @@ def _first_arg_text(args: Any) -> str:
     return json.dumps(args, ensure_ascii=False)
 
 
-def run_server_tool(client: Any, model: str, kind: str, args: Any) -> str:
+def run_server_tool(
+    client: Any,
+    model: str,
+    kind: str,
+    args: Any,
+    observation: Optional[RequestObservation] = None,
+) -> str:
     """在网关内部代执行服务端工具（搜索 / 代码执行）。"""
     need = _first_arg_text(args)
     if kind == "search":
@@ -1183,7 +1201,15 @@ def run_server_tool(client: Any, model: str, kind: str, args: Any) -> str:
         use_model,
         prompt,
         types.GenerateContentConfig(tools=tools, max_output_tokens=4096),
+        observation,
     )
+    if observation is not None:
+        snapshot = UsageSnapshot()
+        snapshot.merge(getattr(resp, "usage_metadata", None))
+        billing_model = use_model
+        if observation.model.startswith("aistudio/"):
+            billing_model = "aistudio/" + use_model
+        observation.record_bridge_call(billing_model, snapshot)
     text = (resp.text or "").strip()
     log.info("服务端工具命中 %s（模型 %s）", kind, use_model)
     return text or "(工具没有返回内容)"
@@ -1319,8 +1345,8 @@ def _generate(
         except Exception as exc:
             if not _retryable(exc) or i >= attempts - 1:
                 raise
-            if observation is not None and observation.scope == "single_upstream":
-                observation.scope = "retried_final_only"
+            if observation is not None:
+                observation.note_retry()
             wait = _backoff(i, base, cap)
             log.warning(
                 "上游限流/故障，%.0f 秒后重试（%d/%d）: %s",
@@ -1353,8 +1379,8 @@ def _open_stream(
         except Exception as exc:
             if not _retryable(exc) or i >= attempts - 1:
                 raise
-            if observation is not None and observation.scope == "single_upstream":
-                observation.scope = "retried_final_only"
+            if observation is not None:
+                observation.note_retry()
             wait = _backoff(i, base, cap)
             log.warning(
                 "上游限流/故障，%.0f 秒后重试（%d/%d）: %s",
@@ -1382,12 +1408,11 @@ def generate_with_bridge(
     resp: Any = None
 
     for round_no in range(max_rounds + 1):
-        if observation is not None and round_no > 0:
-            observation.scope = "bridge_last_observed_only"
         resp = _generate(client, model, work, config, observation)
         if observation is not None:
             observation.snapshot = UsageSnapshot()
             observation.snapshot.merge(getattr(resp, "usage_metadata", None))
+            observation.record_bridge_call(observation.model, observation.snapshot)
         if not enabled:
             return resp
 
@@ -1411,6 +1436,8 @@ def generate_with_bridge(
         except Exception:
             return resp
 
+        if observation is not None:
+            observation.begin_bridge()
         work.append(types.Content(role="model", parts=model_parts))
         resp_parts: List[types.Part] = []
         for c in calls:
@@ -1420,7 +1447,7 @@ def generate_with_bridge(
             except Exception:
                 args = {}
             kind = server_tool_kind(fn["name"]) or "search"
-            text = run_server_tool(client, model, kind, args)
+            text = run_server_tool(client, model, kind, args, observation)
             log.info("服务端代执行 %s -> %d 字符", fn["name"], len(text))
             resp_parts.append(
                 types.Part(
@@ -2009,7 +2036,9 @@ def _stats_html(data: Dict[str, Any]) -> str:
 
 
 @app.get("/stats")
-def stats(days: int = 7, format: str = "json", session: str = ""):
+def stats(request: Request, days: int = 7, format: str = "json", session: str = ""):
+    if not _can_manage_providers(request):
+        return _err("用量统计仅限本机访问", 403)
     try:
         data = USAGE.stats(days=max(1, min(days, 90)), session=session)
     except ValueError as exc:
@@ -2020,8 +2049,10 @@ def stats(days: int = 7, format: str = "json", session: str = ""):
 
 
 @app.get("/dashboard")
-def dashboard():
+def dashboard(request: Request):
     """托管 web/dashboard.html（自定义可视化页面，缺失时给出可读提示）。"""
+    if not _can_manage_providers(request):
+        return _err("用量看板仅限本机访问", 403)
     path = os.path.join(
         os.path.dirname(os.path.abspath(__file__)), "web", "dashboard.html"
     )
@@ -2399,7 +2430,6 @@ async def chat_completions(req: ChatRequest, request: Request):
                     backend,
                     observation,
                 )
-                observation.snapshot.merge(getattr(resp, "usage_metadata", None))
                 text = san.restore(resp.text or "") or ""
                 tool_calls = extract_tool_calls(resp, backend, observation)
                 if (
@@ -2438,11 +2468,15 @@ async def chat_completions(req: ChatRequest, request: Request):
                     ],
                     "usage": _usage(resp),
                 }
-                if observation.scope != "single_upstream":
-                    payload["proxy_usage"] = {
-                        "complete": False,
-                        "scope": observation.scope,
-                    }
+                if (
+                    observation.bridge_usage is not None
+                    and not observation.snapshot.usage_present
+                ):
+                    payload.pop("usage")
+                if observation.scope != "single_upstream" and _flag(
+                    "PROXY_USAGE_ENABLED", True
+                ):
+                    payload["proxy_usage"] = observation.proxy_usage()
                 log.info(
                     "POST stream=False model=%s chars=%d tool_calls=%d tools_in=%d names=%s",
                     model,
@@ -2451,7 +2485,6 @@ async def chat_completions(req: ChatRequest, request: Request):
                     len(body.get("tools") or []),
                     [c["function"]["name"] for c in tool_calls],
                 )
-                observation.snapshot.merge(getattr(resp, "usage_metadata", None))
                 u = observation.snapshot.openai()
                 log.info(
                     "用量 in=%d cache=%d out=%d thoughts=%d",
@@ -2562,6 +2595,7 @@ async def chat_completions(req: ChatRequest, request: Request):
                         server_tool_kind(c["function"]["name"]) for c in pending_calls
                     )
                 ):
+                    observation.begin_bridge()
                     work = list(contents)
                     call_parts: List[types.Part] = []
                     fn_parts: List[types.Part] = []
@@ -2579,7 +2613,9 @@ async def chat_completions(req: ChatRequest, request: Request):
                             )
                         )
                         kind = server_tool_kind(fn["name"]) or "search"
-                        result = run_server_tool(client, api_model, kind, args)
+                        result = run_server_tool(
+                            client, api_model, kind, args, observation
+                        )
                         log.info(
                             "服务端代执行(流式) %s -> %d 字符", fn["name"], len(result)
                         )
@@ -2596,7 +2632,6 @@ async def chat_completions(req: ChatRequest, request: Request):
                     )
                     work.append(types.Content(role="user", parts=fn_parts))
 
-                    observation.scope = "bridge_initial_only"
                     resp2 = generate_with_bridge(
                         client,
                         api_model,
@@ -2605,6 +2640,7 @@ async def chat_completions(req: ChatRequest, request: Request):
                         bridge_enabled,
                         bridge_rounds,
                         backend,
+                        observation,
                     )
                     text2 = san.restore(resp2.text or "") or ""
                     if text2:
@@ -2650,11 +2686,10 @@ async def chat_completions(req: ChatRequest, request: Request):
                     "include_usage"
                 ) and observation.snapshot.usage_present:
                     final["usage"] = observation.snapshot.openai()
-                if observation.scope != "single_upstream":
-                    final["proxy_usage"] = {
-                        "complete": False,
-                        "scope": observation.scope,
-                    }
+                if observation.scope != "single_upstream" and _flag(
+                    "PROXY_USAGE_ENABLED", True
+                ):
+                    final["proxy_usage"] = observation.proxy_usage()
                 yield sse(final)
                 yield "data: [DONE]\n\n"
                 log.info(
@@ -2710,6 +2745,11 @@ async def chat_completions(req: ChatRequest, request: Request):
 
 if __name__ == "__main__":
     import uvicorn
+
+    try:
+        validate_bind(HOST, PROXY_API_KEY)
+    except ValueError as exc:
+        raise SystemExit(str(exc)) from None
 
     log.info("Base URL: http://%s:%d/v1", HOST, PORT)
     log.info(
