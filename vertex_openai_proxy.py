@@ -14,6 +14,7 @@ vertex_openai_proxy.py
 from __future__ import annotations
 
 import base64
+from difflib import get_close_matches
 import itertools
 from html import escape as html_escape
 import json
@@ -182,6 +183,17 @@ MODEL_ALIASES = {
     "gemini-pro-latest": "gemini-2.5-pro",
     "gemini-flash-latest": "gemini-2.5-flash",
 }
+
+# Known local deployments that are accepted without advertising them in /v1/models.
+_VERTEX_LOCAL_MODELS = {"gemini-4-hydrogen"}
+_MODEL_SEGMENT = r"[A-Za-z0-9][A-Za-z0-9_.@-]*"
+_VERTEX_PUBLISHER_MODEL = rf"publishers/{_MODEL_SEGMENT}/models/{_MODEL_SEGMENT}"
+_VERTEX_RESOURCE = re.compile(
+    rf"(?:{_VERTEX_PUBLISHER_MODEL}|projects/{_MODEL_SEGMENT}/locations/"
+    rf"{_MODEL_SEGMENT}/(?:{_VERTEX_PUBLISHER_MODEL}|(?:models|endpoints)/{_MODEL_SEGMENT}))"
+)
+_CLAUDE_MODEL = re.compile(rf"claude-{_MODEL_SEGMENT}", re.I)
+_AISTUDIO_MODEL = re.compile(rf"(?:(?:models|tunedModels)/)?{_MODEL_SEGMENT}")
 
 # --------------------------------------------------------------------------
 # thought_signature 缓存
@@ -1102,6 +1114,56 @@ def normalize_model(name: Optional[str]) -> str:
             name = name[len(prefix) :]
     name = name or DEFAULT_MODEL
     return MODEL_ALIASES.get(name, name)
+
+
+def _known_vertex_model(model: str) -> bool:
+    return (
+        model in MODELS
+        or model in _VERTEX_LOCAL_MODELS
+        or model == normalize_model(None)
+        or model in _extra_vertex_models()
+        or (".." not in model and _VERTEX_RESOURCE.fullmatch(model) is not None)
+    )
+
+
+def _extra_vertex_models() -> set[str]:
+    return {
+        name.strip()
+        for name in os.getenv("VERTEX_EXTRA_MODELS", "").split(",")
+        if name.strip()
+    }
+
+
+def _unknown_model(raw_model: Optional[str], model: str) -> JSONResponse:
+    known = (
+        set(MODELS)
+        | MODEL_ALIASES.keys()
+        | _VERTEX_LOCAL_MODELS
+        | _extra_vertex_models()
+    )
+    known.add(normalize_model(None))
+    if compat:
+        disabled = PROVIDER_SWITCHES.disabled()
+        for provider, config in compat.load_providers().items():
+            if (
+                provider in disabled
+                or not (config.get("base_url") or "").strip()
+                or config.get("image_generation") is True
+            ):
+                continue
+            for name in config.get("models") or []:
+                known.add(f"{provider}/{name}")
+                if provider != "aistudio":
+                    known.add(name)
+    suggestions = get_close_matches(model, sorted(known), n=3)
+    message = f"未知模型：{(raw_model or model).strip()[:160]}。"
+    if suggestions:
+        message += "你可能想用：" + "、".join(suggestions) + "。"
+    return _err(
+        message + "可通过 GET /v1/models 查看已配置的模型。",
+        404,
+        "invalid_request_error",
+    )
 
 
 def _finish_reason(resp: Any) -> str:
@@ -2268,6 +2330,22 @@ async def chat_completions(req: ChatRequest, request: Request):
 
     if not body.get("messages"):
         return _err("messages 不能为空", 400, "invalid_request_error")
+
+    legacy = _flag("UNKNOWN_MODEL_FALLBACK")
+    is_claude = _CLAUDE_MODEL.fullmatch(model) is not None or (
+        legacy and model.lower().startswith("claude")
+    )
+    is_aistudio = model.lower().startswith("aistudio/")
+    routed = (
+        compat.resolve(model) if compat and not (is_claude or is_aistudio) else None
+    )
+    if is_aistudio:
+        if not legacy and (
+            ".." in model or not _AISTUDIO_MODEL.fullmatch(model.split("/", 1)[1])
+        ):
+            return _unknown_model(req.model, model)
+    elif not (is_claude or routed or legacy or _known_vertex_model(model)):
+        return _unknown_model(req.model, model)
     try:
         identity = resolve_session(body, model, request.headers.get("x-session-id"))
     except ValueError as exc:
@@ -2314,7 +2392,7 @@ async def chat_completions(req: ChatRequest, request: Request):
 
     try:
         # claude-* 走 AnthropicVertex 分支（Gemini 与 Claude 结构不兼容，必须分开转换）
-        if model.lower().startswith("claude"):
+        if is_claude:
             denial = begin()
             if denial is not None:
                 return denial
@@ -2325,7 +2403,7 @@ async def chat_completions(req: ChatRequest, request: Request):
         # 而 OpenAI 协议里没这个字段，多轮工具调用必然 400。
         backend = "vertex"
         api_model = model
-        if model.lower().startswith("aistudio/"):
+        if is_aistudio:
             if "aistudio" in PROVIDER_SWITCHES.disabled():
                 return _err("该通道已关闭", 503, "provider_disabled")
             backend = "aistudio"
@@ -2333,7 +2411,6 @@ async def chat_completions(req: ChatRequest, request: Request):
             log.info("AI Studio 原生通道: %s -> %s", model, api_model)
 
         # 通用 OpenAI 兼容通道（DeepSeek / GLM / Grok / OpenAI / Ollama / 中转站）
-        routed = compat.resolve(model) if (compat and backend == "vertex") else None
         if routed:
             if routed[0] in PROVIDER_SWITCHES.disabled():
                 return _err("该通道已关闭", 503, "provider_disabled")
@@ -2350,7 +2427,8 @@ async def chat_completions(req: ChatRequest, request: Request):
 
         # Gemini 3/4 系要求历史 functionCall 必须带 thought_signature；
         # 缺了就降级成文本，否则模型会跟着降级、把工具调用写成文本
-        require_sig = model.lower().startswith(("gemini-3", "gemini-4"))
+        signature_model = api_model.rsplit("/", 1)[-1] if backend == "vertex" else model
+        require_sig = signature_model.lower().startswith(("gemini-3", "gemini-4"))
         system, contents = build_contents(
             body.get("messages") or [], backend, require_sig, observation
         )

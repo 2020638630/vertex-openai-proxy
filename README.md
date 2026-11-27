@@ -78,6 +78,21 @@ stop_proxy.bat              :: 核验本项目进程身份后停止（端口默�
 启用后，聊天、生图与模型列表都要求该凭据。健康探测可用开放的 `GET /healthz`。
 监听非回环地址必须设置 Key，跨不可信网络传输时应由可信入口提供 HTTPS。
 
+### 模型名称校验
+
+聊天请求使用无法识别的短名或通道前缀时，代理直接返回 HTTP 404，并在有相近
+匹配时给出最多三个建议。这类请求不进入额度检查，也不提交给上游。已配置模型
+可通过 `GET /v1/models` 查看。
+
+已有别名（如 `gemini-2.0-flash` 和 `deepseek-v4.1-flash-maas`）照常归一。
+已配置的兼容通道继续支持 `provider/model` 动态模型名。Vertex 的
+`publishers/.../models/...` 和 `projects/.../locations/.../...` 完整资源名
+按原值传给 SDK，由上游检查访问权限和实际可用性。
+
+如需使用目录外的 Vertex 短名，可在 `.env` 的 `VERTEX_EXTRA_MODELS` 补充，
+以逗号分隔。原有 `DEFAULT_MODEL` 配置仍生效。`UNKNOWN_MODEL_FALLBACK=1`
+可恢复旧版的未知名称向 Vertex 转发行为。
+
 ### DeepSeek-V4.1-Flash（Vertex MaaS）
 
 使用短名 `deepseek-v4.1-flash-maas`，或在模型列表选择完整名称
