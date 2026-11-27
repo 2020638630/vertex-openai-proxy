@@ -34,3 +34,5 @@ sandbox-demo/
 docs/
 *结算*.csv
 *价格表*.csv
+frontend/node_modules/
+web/dist/

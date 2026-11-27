@@ -6,7 +6,7 @@
 本地 **OpenAI 兼容网关**：把标准 `/v1/chat/completions` 请求经官方 `google-genai` SDK 转发到 **Vertex AI**（Gemini），让只支持 OpenAI 协议的本地 Agent（如 ZCode）可以直接用 Vertex 额度。
 
 也支持 OpenAI 兼容聊天通道和 [Colab Qwen-Image 生图](#colab-qwen-image-生图)。
-本机看板提供用量统计、模型和价格配置、全局限额，以及 Colab GPU 释放入口。
+本机看板提供用量统计、模型和价格配置、全局限额，以及独立的 Colab 生图工作台。
 
 > **定位**：个人自用项目，围绕「本地可控 + 成本可观测」打磨 —— 密钥不出本机、出站脱敏、
 > 每次调用花了多少可查。欢迎参考和借鉴，但不承诺生产可用性。
@@ -239,12 +239,13 @@ curl http://127.0.0.1:4000/v1/models  # 会列出 ollama/qwen2.5:7b 等
 模型可写 `qwen-image-2.1` 或 `colab-image/qwen-image-2.1`，后者会出现在 `GET /v1/models`。
 默认生成一张 1024×1024 图片，30 步、随机种子（`seed=-1`），响应为 `b64_json`。
 
-在 `Google-Colab` 目录按以下顺序操作：
+首次使用时，在同级 `Google-Colab` 目录运行 `python qwen_image_cli.py auth` 完成授权。
+在 Windows 上打开 [生图工作台](http://127.0.0.1:4000/studio)，点击 **一键启动 Colab**。
+页面会显示申请 L4、建立端口 8000 隧道和加载模型的进度，也可展开查看最近日志。
+服务就绪后提交提示词。画廊在当前浏览器的 IndexedDB 内保存最近 50 张图片和参数。
 
-1. 首次使用时运行 `python qwen_image_cli.py auth` 完成授权。
-2. 运行 `python qwen_image_cli.py start`，启动默认的 `qwen-img` 运行时。
-3. 在另一个终端运行 `python qwen_image_cli.py tunnel`，保持该窗口打开以转发本机 8000 端口。
-4. 打开 [模型与服务](http://127.0.0.1:4000/model-settings)，检查连通状态，等到「服务就绪」后再提交生图请求。
+也可在终端运行 `python qwen_image_cli.py start`，再运行
+`python qwen_image_cli.py tunnel --port 8000` 保持手动转发。
 
 上游启用鉴权时，在代理的 `.env` 填入 `COLAB_IMAGE_API_KEY`，与上游的 Bearer 密钥一致。
 代理直连本地转发端口，读取超时为 300 秒。无法连接时返回 503，读取超时时返回 502。
@@ -260,15 +261,12 @@ token、零代理费用记账，并计入请求和频率限额。Colab 资源费
 
 ### 本机模型与服务管理
 
-从本机打开 [用量看板](http://127.0.0.1:4000/dashboard)，点 **模型与服务** 可查看模型、暂停或恢复兼容通道，
-并检查生图服务的本地转发状态。通道开关保存在 `data/provider-switches.json`，
-立即生效，重启后保留。暂停只影响代理接收的新请求。
+从本机打开 [模型与服务](http://127.0.0.1:4000/model-settings)，可以查看模型、暂停或恢复兼容通道。
+通道开关保存在 `data/provider-switches.json`，立即生效，重启后保留。暂停只影响代理接收的新请求。
 
-Windows 本机存在同级目录 `Google-Colab/qwen_image_cli.py` 时，可在页面点
-**释放 Colab GPU** 并确认。代理会调用现有脚本的 `stop --session qwen-img`，
-即使转发不通也能尝试释放。释放会中断运行中的生图任务。也可以在终端运行
-`python qwen_image_cli.py stop`。仅关闭隧道窗口不会释放远端 GPU。
-首次授权、启动实例和建立转发仍在终端操作。
+在生图工作台点击 **释放 GPU** 并确认时，代理先清理托管隧道，再调用
+`python qwen_image_cli.py stop --session qwen-img` 释放远端 GPU。
+关闭代理会清理托管隧道。要停止远端 Colab 计费，请先释放 GPU。
 模型管理操作仅接受本机同源请求。
 
 同一页面可修改兼容通道的**上游模型列表**和模型发现结果（写入 `providers.json`）。
@@ -523,7 +521,7 @@ GET /stats                 今日 + 近 7 日，JSON
 GET /stats?format=html     服务端拼的简易一屏页面
 GET /stats?session=<ref>   按匿名会话引用筛选
 GET /stats?session=unattributed  历史／无法归属的记录
-GET /dashboard             自定义可视化面板（读取 web/dashboard.html）
+GET /dashboard             网关用量看板
 GET /healthz               存活探针 + 当前限额模式
 ```
 
@@ -582,40 +580,26 @@ pip install mcp
 - 默认 `deepseek-flash`（$0.002/次）；需要更强判断力时把 `CRITERIA_MODEL` 换成
   `gemini-4-argon`（约 $0.1/次）
 
-## 可视化面板
+## 本机控制台
 
-`/dashboard` 托管 `web/dashboard.html`（单文件、无外部依赖、纯前端 `fetch('/stats?days=7')`）。
+在仓库根目录执行一次前端构建：
 
-页面内包含：今日花费 / tokens / 请求数（含成功率）/ 缓存命中率四张卡片、四条限额水位
-（**花费 / 未命中 token / 总 token / 请求数**，超限标红并显示超出量）、近 7 日趋势
-（可切换 Tokens / 请求数 / 成本）、模型分布（带百分比）、最近错误日志，以及 60 秒自动刷新。
+```powershell
+npm --prefix frontend ci
+npm run build
+```
 
-**数字可点击切换单位**：右上「数字」按钮或直接点 KPI 上的大数字，可在完整数字
-（54,201,844）和中文单位（5420万 / 1.20亿）之间切换，选择存 localStorage。
-DAILY_COST_LIMIT=0 时花费水位条自动隐藏。
+构建产物位于 `web/dist/`。之后启动 Python 代理即可访问，不需要运行 Node 服务：
 
-要换成自己的页面，直接覆盖 `web/dashboard.html` 即可，代理无需重启（每次请求现读）。
-文件不存在时 `/dashboard` 返回 404 和一句提示，不影响其他接口。
+- [用量看板](http://127.0.0.1:4000/dashboard)提供请求、估算费用、Token、缓存、全局水位、会话筛选和 60 秒自动刷新。
+- [生图工作台](http://127.0.0.1:4000/studio)提供 Colab 启停、日志、图片生成和本地画廊。
+- [模型与服务](http://127.0.0.1:4000/model-settings)提供兼容通道、模型价格、全局限额和 Vertex 原生模型四个标签页。
 
-### 趋势图的三种数据状态
+缺少构建产物时，用量看板和模型页加载旧版页面，工作台提示执行构建。
+如果启动代理后才首次构建，请重启代理。
 
-`/stats` 的 `daily[]` 每项带 `alive`（当日是否有心跳），前端据此区分三种状态：
-
-| 状态 | 判定 | 画法 |
-| --- | --- | --- |
-| 有流量 | `requests > 0` | 青色实心点 + 曲线 + 面积渐变 |
-| 零调用 | `requests == 0 && alive` | 灰色小点，**线继续**（服务活着，只是没请求） |
-| 无数据 | `requests == 0 && !alive` | 不画点；**单日缺失用灰虚线桥接**（标注"无数据"），连续 ≥2 天缺失才断开 |
-
-> 判定顺序要求 `requests > 0` 优先：`alive` 心跳是后加的，历史日期可能
-> `requests > 0` 但 `alive == false`（如 10-21），先判 `alive` 会把历史流量误标成"无数据"。
-
-心跳由代理写入 `data/usage/YYYY-MM-DD.alive`：服务启动时落一次，之后每次 `/healthz`
-最多每分钟一次（节流）。它只用于区分"没运行"与"运行了但 0 调用"，**不计入任何用量统计**。
-
-> 该页面是用 `gemini-3.8-flash` 出视觉、`deepseek-flash` 做功能增补的：
-> 前者负责布局与配色，后者只在原 CSS 上做加法（18 个 CSS 变量、33 个元素 id 零改动）。
-> 验收脚本见 `docs/bench/`（本地目录，不入库）。
+用量看板将 `requests > 0` 的日期绘制为有调用，`alive` 为真且请求数为 0 的日期绘制为零调用。
+其余日期标记为无数据，折线在这些日期断开。心跳记录位于 `data/usage/YYYY-MM-DD.alive`，不计入用量统计。
 
 ## 日志
 

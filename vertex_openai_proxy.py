@@ -13,7 +13,9 @@ vertex_openai_proxy.py
 
 from __future__ import annotations
 
+import atexit
 import base64
+from contextlib import asynccontextmanager
 from difflib import get_close_matches
 import itertools
 from html import escape as html_escape
@@ -25,6 +27,7 @@ import random
 import re
 import socket
 import sys
+import subprocess
 import threading
 import time
 import uuid
@@ -42,7 +45,8 @@ import httpx
 from fastapi import FastAPI, Request
 from fastapi.exception_handlers import request_validation_exception_handler
 from fastapi.exceptions import RequestValidationError
-from fastapi.responses import HTMLResponse, JSONResponse, StreamingResponse
+from fastapi.responses import FileResponse, HTMLResponse, JSONResponse, StreamingResponse
+from fastapi.staticfiles import StaticFiles
 from starlette.concurrency import run_in_threadpool
 from google import genai
 from google.genai import types
@@ -60,6 +64,7 @@ from provider_control import (
     ColabRuntime,
     ProviderStateError,
     ProviderSwitches,
+    StudioShareRuntime,
     colab_health,
 )
 from sanitizer import Sanitizer, StreamRestorer
@@ -363,13 +368,32 @@ def _compact_sig_file() -> None:
 _load_sig_cache()
 
 
-app = FastAPI(title="Vertex AI OpenAI-Compatible Proxy", version="1.0.0")
+@asynccontextmanager
+async def _lifespan(_app: FastAPI):
+    try:
+        yield
+    finally:
+        await run_in_threadpool(STUDIO_SHARE.shutdown)
+        await run_in_threadpool(COLAB_RUNTIME.shutdown)
+
+
+WEB_ROOT = Path(__file__).resolve().parent / "web"
+app = FastAPI(
+    title="Vertex AI OpenAI-Compatible Proxy", version="1.0.0", lifespan=_lifespan
+)
+if (WEB_ROOT / "dist" / "assets").is_dir():
+    app.mount("/assets", StaticFiles(directory=WEB_ROOT / "dist" / "assets"), name="console-assets")
 PROVIDER_SWITCHES = ProviderSwitches(
     Path(__file__).resolve().parent / "data" / "provider-switches.json"
 )
 COLAB_RUNTIME = ColabRuntime(
     Path(__file__).resolve().parents[1] / "Google-Colab" / "qwen_image_cli.py"
 )
+STUDIO_SHARE = StudioShareRuntime(
+    Path(__file__).resolve().parents[1] / "Google-Colab" / "share_studio.py"
+)
+atexit.register(STUDIO_SHARE.shutdown)
+atexit.register(COLAB_RUNTIME.shutdown)
 PROXY_API_KEY = os.getenv("PROXY_API_KEY", "").strip()
 
 
@@ -2122,27 +2146,6 @@ def stats(request: Request, days: int = 7, format: str = "json", session: str = 
     return data
 
 
-@app.get("/dashboard")
-def dashboard(request: Request):
-    """托管 web/dashboard.html（自定义可视化页面，缺失时给出可读提示）。"""
-    if not _can_manage_providers(request):
-        return _err("用量看板仅限本机访问", 403)
-    path = os.path.join(
-        os.path.dirname(os.path.abspath(__file__)), "web", "dashboard.html"
-    )
-    if not os.path.exists(path):
-        return _err(
-            "还没有自定义面板：把页面保存为 web/dashboard.html 后刷新本页即可",
-            404,
-            "not_found",
-        )
-    try:
-        with open(path, encoding="utf-8") as f:
-            return HTMLResponse(f.read())
-    except OSError as exc:
-        return _err("读取 web/dashboard.html 失败: %s" % exc, 500, "io_error")
-
-
 def _can_manage_providers(request: Request) -> bool:
     host = request.headers.get("host", "")
     if (
@@ -2157,21 +2160,32 @@ def _can_manage_providers(request: Request) -> bool:
     return origin == f"{request.url.scheme}://{host}"
 
 
+@app.get("/dashboard", response_class=HTMLResponse)
+@app.get("/studio", response_class=HTMLResponse)
 @app.get("/model-settings", response_class=HTMLResponse)
-def model_settings(request: Request):
+@app.get("/settings", response_class=HTMLResponse)
+def console_page(request: Request):
     if not _can_manage_providers(request):
-        return _err("模型管理仅限本机访问", 403)
-    page = Path(__file__).resolve().parent / "web" / "model-settings.html"
-    try:
+        return _err("控制台仅限本机访问", 403)
+    headers = {
+        "Cache-Control": "no-store",
+        "Content-Security-Policy": "frame-ancestors 'none'",
+    }
+    index = WEB_ROOT / "dist" / "index.html"
+    if index.is_file():
+        return FileResponse(index, media_type="text/html", headers=headers)
+    if request.url.path == "/studio":
         return HTMLResponse(
-            page.read_text(encoding="utf-8"),
-            headers={
-                "Cache-Control": "no-store",
-                "Content-Security-Policy": "frame-ancestors 'none'",
-            },
+            "<!doctype html><meta charset=utf-8><title>生图工作台</title>"
+            "<p>请先在项目目录执行 npm --prefix frontend ci 和 npm run build，"
+            "然后重启代理。</p>",
+            status_code=503, headers=headers,
         )
+    fallback = "dashboard.html" if request.url.path == "/dashboard" else "model-settings.html"
+    try:
+        return HTMLResponse((WEB_ROOT / fallback).read_text(encoding="utf-8"), headers=headers)
     except OSError:
-        return _err("无法读取模型管理页面", 500)
+        return _err("无法读取控制台页面，请先构建前端", 503)
 
 
 @app.get("/local/provider-settings")
@@ -2275,7 +2289,48 @@ def set_model_price(req: ModelPriceSettings, request: Request):
 def local_colab_health(request: Request):
     if not _can_manage_providers(request):
         return _err("服务检查仅限本机访问", 403)
-    return JSONResponse(colab_health(), headers={"Cache-Control": "no-store"})
+    return JSONResponse(
+        COLAB_RUNTIME.health(colab_health()), headers={"Cache-Control": "no-store"}
+    )
+
+
+@app.post("/local/colab-start")
+def local_colab_start(request: Request):
+    if not _can_manage_providers(request):
+        return _err("启动运行时仅限本机同源访问", 403)
+    status, state = COLAB_RUNTIME.start()
+    code = {"accepted": 202, "ready": 200, "busy": 409, "unavailable": 503, "failed": 500}
+    return JSONResponse(state, status_code=code[status], headers={"Cache-Control": "no-store"})
+
+
+@app.get("/local/colab-logs")
+def local_colab_logs(request: Request):
+    if not _can_manage_providers(request):
+        return _err("运行时日志仅限本机访问", 403)
+    try:
+        logs = COLAB_RUNTIME.logs()
+    except FileNotFoundError:
+        return _err("未找到本机 Colab CLI", 503)
+    except subprocess.TimeoutExpired:
+        return _err("Colab 日志读取超时", 504)
+    except (OSError, RuntimeError):
+        return _err("Colab CLI 无法读取日志", 502)
+    return JSONResponse({"logs": logs}, headers={"Cache-Control": "no-store"})
+
+
+@app.get("/local/colab-usage")
+def local_colab_usage(request: Request):
+    if not _can_manage_providers(request):
+        return _err("点数查询仅限本机访问", 403)
+    try:
+        data = COLAB_RUNTIME.usage()
+    except FileNotFoundError:
+        return _err("未找到本机 Colab CLI", 503)
+    except subprocess.TimeoutExpired:
+        return _err("Colab 点数查询超时", 504)
+    except (OSError, RuntimeError, ValueError):
+        return _err("Colab CLI 无法查询点数", 502)
+    return JSONResponse(data, headers={"Cache-Control": "no-store"})
 
 
 @app.post("/local/colab-stop")
@@ -2292,6 +2347,40 @@ def local_colab_stop(request: Request):
         "failed": (502, "CLI 未确认释放运行时，请在终端运行 stop 查看原因"),
     }[status]
     return _err(message, code)
+
+
+@app.get("/local/studio-share")
+def local_studio_share_status(request: Request):
+    if not _can_manage_providers(request):
+        return _err("临时分享状态仅限本机访问", 403)
+    return JSONResponse(STUDIO_SHARE.status(), headers={"Cache-Control": "no-store"})
+
+
+@app.post("/local/studio-share/start")
+async def local_studio_share_start(request: Request):
+    if not _can_manage_providers(request):
+        return _err("开启临时分享仅限本机同源访问", 403)
+    max_images = 20
+    try:
+        body = await request.json()
+        if isinstance(body, dict) and isinstance(body.get("max_images"), int):
+            max_images = body["max_images"]
+    except Exception:
+        pass
+    upstream_port = request.url.port or 4000
+    status, state = await run_in_threadpool(
+        STUDIO_SHARE.start, upstream_port, max_images, PROXY_API_KEY
+    )
+    code = {"running": 200, "unavailable": 503, "failed": 502, "stopped": 409}.get(status, 500)
+    return JSONResponse(state, status_code=code, headers={"Cache-Control": "no-store"})
+
+
+@app.post("/local/studio-share/stop")
+async def local_studio_share_stop(request: Request):
+    if not _can_manage_providers(request):
+        return _err("关闭临时分享仅限本机同源访问", 403)
+    state = await run_in_threadpool(STUDIO_SHARE.stop)
+    return JSONResponse(state, headers={"Cache-Control": "no-store"})
 
 
 @app.post("/v1/images/generations")

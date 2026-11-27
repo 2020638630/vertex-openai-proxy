@@ -56,8 +56,6 @@ def test_dashboard_inventory_and_persistent_switch(client, monkeypatch):
         pytest.fail("Disabled provider was called")
 
     monkeypatch.setattr(vp.compat, "forward_images_generations", never)
-    assert "/model-settings" in client.get("/dashboard").text
-    assert "释放 Colab GPU" in client.get("/model-settings").text
     inventory = client.get(SETTINGS).json()
     colab = next(p for p in inventory["providers"] if p["name"] == "colab-image")
     assert colab == {
@@ -206,7 +204,9 @@ def test_health_checks_fixed_local_target_without_system_proxy(client, monkeypat
     def handler(request):
         assert request.method == "GET"
         assert str(request.url) == "http://127.0.0.1:8000/health"
-        return httpx.Response(200, json={"status": "loading", "other": "not exposed"})
+        return httpx.Response(
+            200, json={"status": "loading", "gpu": "NVIDIA L4", "other": "not exposed"}
+        )
 
     def fake_client(**kwargs):
         assert kwargs["trust_env"] is False
@@ -214,7 +214,14 @@ def test_health_checks_fixed_local_target_without_system_proxy(client, monkeypat
 
     monkeypatch.setattr(control.httpx, "Client", fake_client)
     assert client.get("/local/colab-health?url=https://untrusted.invalid").json() == {
-        "status": "loading"
+        "status": "loading",
+        "phase": "loading_model",
+        "tunnel_running": False,
+        "gpu": "NVIDIA L4",
+        "model": "qwen-image-2.1",
+        "started_at": None,
+        "last_error": None,
+        "colab_control_available": vp.COLAB_RUNTIME.available(),
     }
 
 

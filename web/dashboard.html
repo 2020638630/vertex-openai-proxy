@@ -1266,43 +1266,6 @@
     });
     ctx.stroke();
 
-    // 单日缺失桥接：中间只隔 1 天时，用灰虚线把两端连起来（数值未知，不编造）；
-    // 连续 2 天以上缺失仍然断开，避免把"停机一段时间"画成连续曲线
-    for (let i = 1; i < chartPoints.length - 1; i++) {
-      if (chartPoints[i].state !== 'nodata') continue;
-      const prev = chartPoints[i - 1];
-      const next = chartPoints[i + 1];
-      if (prev.state === 'nodata' || next.state === 'nodata') continue;
-      const yMid = prev.y + (next.y - prev.y) * 0.5;
-      ctx.save();
-      ctx.strokeStyle = 'rgba(148, 163, 184, 0.5)';
-      ctx.lineWidth = 1.5;
-      ctx.setLineDash([4, 4]);
-      ctx.beginPath();
-      ctx.moveTo(prev.x, prev.y);
-      ctx.lineTo(next.x, next.y);
-      ctx.stroke();
-      ctx.setLineDash([]);
-      // 空心点：表示"这天无数据，数值未知"
-      ctx.beginPath();
-      ctx.arc(chartPoints[i].x, yMid, 3, 0, Math.PI * 2);
-      ctx.fillStyle = '#090d16';
-      ctx.fill();
-      ctx.strokeStyle = 'rgba(148, 163, 184, 0.7)';
-      ctx.lineWidth = 1;
-      ctx.stroke();
-      ctx.font = '9px ' + monoStack;
-      ctx.textAlign = 'center';
-      const nl = '无数据';
-      const nlW = ctx.measureText(nl).width;
-      const nlY = yMid - 9;
-      ctx.fillStyle = 'rgba(9, 13, 22, 0.92)';
-      ctx.fillRect(chartPoints[i].x - nlW / 2 - 3, nlY - 9, nlW + 6, 12);
-      ctx.fillStyle = '#64748b';
-      ctx.fillText(nl, chartPoints[i].x, nlY);
-      ctx.restore();
-    }
-
     // 三种状态的点：有流量实心大点 / 零调用灰色小点 / 无数据不画点
     chartPoints.forEach(pt => {
       if (pt.state === 'nodata') return;
