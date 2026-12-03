@@ -548,6 +548,98 @@ GET /healthz               存活探针 + 当前限额模式
 统计引用不是原始客户端 ID，也不能用于恢复或取得会话准入资格。
 `skipped_records` 和 `read_errors` 分别报告无法解析的记录数及读取失败的日期，页面会提示统计覆盖不完整。
 
+## 工具恢复
+
+### 聊天请求自动恢复
+
+试用时，在 `.env` 中设置以下两个开关并重启代理，客户端保持原来的
+Chat Completions 地址和模型 ID。对只需要单轮过滤的场景，可以仅打开第二项。
+两个开关均默认关闭，把它们改回 `0` 后重启即可退出试用。
+
+```dotenv
+TOOL_RECOVERY_AUTO_ENABLED=1
+TOOL_RECOVERY_SUPPRESS_ENABLED=1
+```
+
+`TOOL_RECOVERY_AUTO_ENABLED=1` 可单独开启聊天请求中的自动建议实验。它检查
+`/v1/chat/completions` 历史末尾配对的单个函数调用和结果。当前只识别
+`read_image` 读取 `.java` 时明确返回的不支持格式错误，且本轮须声明唯一的
+`read` 文本工具、接受同一 `file_path`。符合条件时，在原工具结果后追加固定的
+阅读建议，并记录带请求 ID 的 `tool_recovery_hint`。客户端继续负责权限检查和
+工具执行。开关默认关闭，也可独立于建议 API 使用。
+
+`TOOL_RECOVERY_SUPPRESS_ENABLED=1` 开启独立的单轮工具过滤实验。请求历史末尾
+出现两个连续失败的工具批次时，代理先确认替代工具仍符合条件，再从这一次的
+工具列表移除误用工具，保留全部历史结果。一个批次最多识别 16 个调用，所有结果
+须按不同的调用 ID 一一配对，且全部属于同一工具、同一种明确格式错误，才计为
+一次失败。不同文件路径可以计为同类错误。成功结果、其他工具或新指令会打断序列，
+第三个及以后的连续失败批次恢复原工具列表。重放同一份历史得到相同结果。首条规则
+沿用上述源码误读判定，开关默认关闭。命中时日志记录 `tool_recovery_suppressed`，
+同一请求无需再追加恢复建议。
+
+实测使用 DSH 和原始 `deepseek-v4.1-flash-maas`。`read_image` 连续两次读取
+Java 文件失败后，代理仅在下一次上游请求中移除该工具，候选从 34 个降到 33 个。
+模型随后用 `read` 成功读取文件，之后的请求恢复 34 个工具。并行失败批次已经用
+真实会话工具轨迹和模拟上游做过离线回放，真实模型验证覆盖的是连续单调用失败。
+排查时，在 `logs/proxy.log` 中用 `request_id` 对照 `tool_recovery_suppressed`
+和 `request_shape`，可以核对过滤命中及该请求的工具数量。
+
+### 显式建议 API
+
+Harness 可在工具调用失败后主动向代理请求建议。在代理环境设置
+`TOOL_RECOVERY_ENABLED=1` 并重启即可启用。接口沿用 `/v1` 的 Bearer、本机访问
+和 Origin 规则。默认关闭时，通过访问检查的请求会收到 `404`。
+
+`POST /v1/tool-recovery/advice` 接受 UTF-8 JSON，请求体上限 8 KiB。超限返回
+`413`，格式、重复键或字段无效返回 `400`。例如，Harness 发现图像读取工具
+无法处理 Java 源码，并有一个已授权的文本读取工具，可以发送：
+
+```json
+{
+  "version": 1,
+  "failed_tool_id": "f1",
+  "error_kind": "capability_mismatch",
+  "expected_capability": "read_text",
+  "same_failure_count": 1,
+  "candidates": [{"id": "c1", "capability": "read_text"}]
+}
+```
+
+```json
+{"version":1,"action":"use_tool","reason":"unique_read_candidate","candidate_id":"c1"}
+```
+
+每次请求使用临时短 ID，仅允许 ASCII 字母、数字、短横线和下划线，长度为
+1–32 字符。候选最多 16 项，候选 ID 唯一。只读能力支持 `read_text`、
+`read_image`、`list_files`、`search_text`。`expected_capability` 可省略或为
+`null`；候选可标记为 `other`，该值不参与替代匹配。Harness 按同工具、
+同语义参数、同错误类别计数，`same_failure_count` 是包含本次的整数 1–100。
+语义参数变化时重新计数。只有确认本次调用为可安全重试的只读操作时才发送
+`safe_read_retry: true`，省略时默认为 `false`。
+
+规则按错误类别决定。同一类别内从上到下选择适用条件：
+
+| 错误类别 | 条件 | `action` | `reason` |
+| --- | --- | --- | --- |
+| `permission_denied` | 任意 | `pause` | `permission_denied` |
+| `capability_mismatch` | 排除失败工具后，恰有一个候选符合期望的只读能力 | `use_tool` | `unique_read_candidate` |
+| `capability_mismatch` | 有多个候选匹配 | `abstain` | `ambiguous_read_candidates` |
+| `capability_mismatch` | 无匹配且同项失败至少两次 | `pause` | `repeated_deterministic_failure` |
+| `capability_mismatch` | 其余 | `abstain` | `no_read_candidate` |
+| `invalid_arguments` / `not_found` | 同项失败至少两次 | `pause` | `repeated_deterministic_failure` |
+| `invalid_arguments` / `not_found` | 首次失败 | `abstain` | `first_deterministic_failure` |
+| `transient` | 未确认可安全重试 | `pause` | `unsafe_retry` |
+| `transient` | 确认可安全重试且已失败多次 | `pause` | `retry_budget_exhausted` |
+| `transient` | 确认可安全重试且为首次失败 | `retry_later` | `first_safe_read_retry` |
+| `unknown` | 任意 | `abstain` | `unknown_error` |
+
+仅 `use_tool` 响应带 `candidate_id`。Harness 从当前已授权工具构造候选，
+执行前重新检查权限和参数，并自行决定退避等待。请求字段仅限上述 schema。
+路径、实参、提示词、原始报错、工具输出和来源会话数据应留在客户端。
+代理只计算建议，无工具执行、调用改写或恢复保证。接口不调用模型，
+不使用模型用量账本或 RPM 限额，不保存建议请求，也不收集反馈或训练数据。
+两种合成事件的映射示例见 `tests/test_tool_recovery.py`。
+
 ## 任务卡体检（MCP 工具）
 
 `tools/criteria_mcp.py` 是一个 stdio MCP 服务，**让会话自己调用**：写任务卡/需求文档时

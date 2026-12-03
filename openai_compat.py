@@ -179,6 +179,58 @@ def _headers(cfg: Dict[str, Any]) -> Dict[str, str]:
     return headers
 
 
+def without_function_tool(body: Dict[str, Any], excluded: str) -> Dict[str, Any]:
+    """Remove one advertised function and keep all message history intact."""
+
+    def matches(tool):
+        if not isinstance(tool, dict) or tool.get("type", "function") != "function":
+            return False
+        function = tool.get("function")
+        return isinstance(function, dict) and function.get("name") == excluded
+
+    choice = body.get("tool_choice")
+    if matches(choice):
+        raise ValueError(f"当前模型别名禁用了 {excluded}。")
+    subset = (
+        choice.get("allowed_tools")
+        if isinstance(choice, dict) and choice.get("type") == "allowed_tools"
+        else None
+    )
+    requires_tool = (
+        choice == "required"
+        or (isinstance(choice, dict) and choice.get("type") == "function")
+        or (isinstance(subset, dict) and subset.get("mode") == "required")
+    )
+
+    filtered = dict(body)
+    tools = body.get("tools")
+    if isinstance(tools, list):
+        remaining = [tool for tool in tools if not matches(tool)]
+        if len(remaining) != len(tools):
+            if remaining:
+                filtered["tools"] = remaining
+            else:
+                if requires_tool:
+                    raise ValueError(f"移除 {excluded} 后没有可用的必选工具。")
+                filtered.pop("tools")
+                filtered.pop("tool_choice", None)
+                filtered.pop("parallel_tool_calls", None)
+
+    if isinstance(subset, dict) and isinstance(subset.get("tools"), list):
+        allowed = subset["tools"]
+        remaining = [tool for tool in allowed if not matches(tool)]
+        if len(remaining) != len(allowed):
+            if not remaining and requires_tool:
+                raise ValueError(f"移除 {excluded} 后没有可用的必选工具。")
+            if filtered.get("tools"):
+                filtered["tool_choice"] = (
+                    {**choice, "allowed_tools": {**subset, "tools": remaining}}
+                    if remaining
+                    else "none"
+                )
+    return filtered
+
+
 def build_payload(body: Dict[str, Any], upstream_model: str) -> Dict[str, Any]:
     payload: Dict[str, Any] = {}
     for key in _PASS_FIELDS:

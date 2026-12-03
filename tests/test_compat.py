@@ -62,6 +62,38 @@ def test_build_payload_whitelist_and_stream_options():
     assert "some_client_only_field" not in p
 
 
+def test_disabling_image_tool_keeps_history_and_no_tool_choice():
+    image_tool = {"type": "function", "function": {"name": "read_image"}}
+    read_tool = {"type": "function", "function": {"name": "read"}}
+    messages = [
+        {"role": "tool", "tool_call_id": "prior-image", "content": "prior result"}
+    ]
+    restricted = {
+        "messages": messages,
+        "tools": [read_tool, image_tool],
+        "tool_choice": {
+            "type": "allowed_tools",
+            "allowed_tools": {"mode": "auto", "tools": [image_tool]},
+        },
+    }
+    filtered = compat.without_function_tool(restricted, "read_image")
+    assert filtered == {
+        "messages": messages,
+        "tools": [read_tool],
+        "tool_choice": "none",
+    }
+    assert restricted["tools"] == [read_tool, image_tool]
+    assert compat.without_function_tool(
+        {
+            "messages": messages,
+            "tools": [image_tool],
+            "tool_choice": "auto",
+            "parallel_tool_calls": True,
+        },
+        "read_image",
+    ) == {"messages": messages}
+
+
 @pytest.mark.parametrize(
     "usage,expected",
     [

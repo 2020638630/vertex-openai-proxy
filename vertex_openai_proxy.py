@@ -48,6 +48,7 @@ from fastapi.exceptions import RequestValidationError
 from fastapi.responses import FileResponse, HTMLResponse, JSONResponse, StreamingResponse
 from fastapi.staticfiles import StaticFiles
 from starlette.concurrency import run_in_threadpool
+from starlette.requests import ClientDisconnect
 from google import genai
 from google.genai import types
 from pydantic import BaseModel, ConfigDict, StrictBool
@@ -69,6 +70,14 @@ from provider_control import (
 )
 from sanitizer import Sanitizer, StreamRestorer
 from session_admission import SessionCapacityExceeded, resolve_session
+from tool_recovery import (
+    Advice,
+    MAX_ADVICE_BODY_BYTES,
+    advise,
+    apply_chat_recovery_hint,
+    next_tool_suppression,
+    parse_advice_request,
+)
 from usage import BudgetExceeded, Usage, model_price_settings
 from usage_observation import (
     RequestObservation,
@@ -2425,6 +2434,24 @@ def images_generations(req: ImageGenerationRequest):
     return response
 
 
+@app.post("/v1/tool-recovery/advice", response_model=Advice, response_model_exclude_none=True)
+async def tool_recovery_advice(request: Request):
+    if not _flag("TOOL_RECOVERY_ENABLED"):
+        return _err("工具恢复建议未启用。", 404, "not_found")
+
+    body = bytearray()
+    try:
+        async for chunk in request.stream():
+            if len(body) + len(chunk) > MAX_ADVICE_BODY_BYTES:
+                return _err("工具恢复建议请求体超过 8 KiB。", 413, "invalid_request_error")
+            body.extend(chunk)
+        advice_request = parse_advice_request(body)
+    except (ValueError, RecursionError, ClientDisconnect):
+        # Validation errors contain submitted values. Only return fixed text.
+        return _err("工具恢复建议请求格式无效。", 400, "invalid_request_error")
+    return advise(advice_request)
+
+
 @app.post("/v1/chat/completions")
 async def chat_completions(req: ChatRequest, request: Request):
     body = req.model_dump()
@@ -2453,6 +2480,20 @@ async def chat_completions(req: ChatRequest, request: Request):
         identity = resolve_session(body, model, request.headers.get("x-session-id"))
     except ValueError as exc:
         return _err(str(exc), 400, "invalid_request_error")
+
+    suppressed_tool = None
+    if compat is not None and _flag("TOOL_RECOVERY_SUPPRESS_ENABLED"):
+        failure = next_tool_suppression(body)
+        if failure is not None:
+            filtered = compat.without_function_tool(body, failure.tool)
+            if filtered.get("tools") != body.get("tools"):
+                body = filtered
+                suppressed_tool = failure
+    recovery_hint_added = (
+        suppressed_tool is None
+        and _flag("TOOL_RECOVERY_AUTO_ENABLED")
+        and apply_chat_recovery_hint(body)
+    )
 
     # 出站脱敏：在转换成 Gemini 结构之前，先把密钥/口令/隐私换成占位符
     san = _make_sanitizer()
@@ -2491,6 +2532,18 @@ async def chat_completions(req: ChatRequest, request: Request):
                 body, request.headers.get("user-agent", ""), model, identity
             )
         )
+        if recovery_hint_added:
+            log.info(
+                "tool_recovery_hint request_id=%s reason=source_image_mismatch",
+                observation.request_id,
+            )
+        if suppressed_tool is not None:
+            log.info(
+                "tool_recovery_suppressed request_id=%s tool=%s reason=%s",
+                observation.request_id,
+                suppressed_tool.tool,
+                suppressed_tool.rule,
+            )
         return None
 
     try:
